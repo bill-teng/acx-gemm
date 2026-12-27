@@ -67,7 +67,11 @@ Use `Command.tc32()` to validate DDR4 offsets and split a job across up to 32 ac
 
 ## Reproduce the run
 
-Use Python 3.12, uv, a C++ compiler, GNU Make, and Verilator. On the tested Apple Silicon host Verilator was installed with `brew install verilator`. Run from this directory.
+The CPU reference suite uses PyTorch 2.15.0, NumPy, and pytest from the `test` dependency group. After the one-time setup above, run it separately with `.venv/bin/python -m pytest tests`.
+
+### RTL simulation
+
+The full hardware source tree also requires a C++ compiler, GNU Make, and Verilator. On the tested Apple Silicon host Verilator was installed with `brew install verilator`. The `sim` group adds CMake and cocotb to the test dependencies.
 
 ```sh
 uv venv --python 3.12 .venv
