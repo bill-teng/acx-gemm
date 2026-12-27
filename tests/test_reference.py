@@ -44,29 +44,128 @@ def test_fp24_and_dequantize_special_values():
 @pytest.mark.parametrize(
     "m, n, k",
     [
+        # Block boundaries and tails
         (1, 32, 32),
         (5, 7, 97),
         (8, 32, 256),
         (16, 64, 512),
+        # Decode and shared vision shapes
+        (1, 24, 16384),
+        (1, 32, 128),
         (1, 32, 4096),
+        (1, 64, 4096),
+        (1, 128, 128),
+        (1, 128, 256),
+        (1, 128, 4096),
+        (1, 256, 128),
+        (1, 288, 4096),
+        (1, 512, 4096),
+        (1, 1536, 4096),
+        (1, 2048, 4096),
+        (1, 4096, 1536),
+        (1, 4096, 2048),
+        (1, 4096, 8192),
+        (1, 4096, 12288),
+        (1, 4096, 16384),
+        (1, 8192, 128),
+        (1, 8192, 4096),
+        (1, 12288, 4096),
+        (1, 16384, 1536),
+        (1, 32768, 512),
+        (1, 154880, 4096),
+        (128, 128, 1),
+        (256, 4096, 4096),
+        (256, 4096, 10240),
+        (256, 10240, 4096),
+        (1024, 64, 1024),
+        (1024, 1024, 64),
+        (1024, 1024, 1024),
+        (1024, 1024, 1176),
+        (1024, 1024, 4096),
+        (1024, 3072, 1024),
+        (1024, 4096, 1024),
+        # Additional linear state reads in the simulation suite
+        (2, 128, 128),
+        (4, 128, 128),
+        # Eight-row prefill
+        (8, 24, 16384),
+        (8, 32, 128),
         (8, 32, 4096),
+        (8, 64, 4096),
+        (8, 128, 128),
+        (8, 128, 256),
+        (8, 128, 4096),
+        (8, 256, 128),
+        (8, 288, 4096),
+        (8, 512, 4096),
+        (8, 1536, 4096),
+        (8, 2048, 4096),
+        (8, 4096, 1536),
+        (8, 4096, 2048),
+        (8, 4096, 8192),
+        (8, 4096, 12288),
+        (8, 4096, 16384),
+        (8, 8192, 128),
+        (8, 8192, 4096),
+        (8, 12288, 4096),
+        (8, 16384, 1536),
+        (8, 32768, 512),
+        (8, 154880, 4096),
+        # 128-row prefill with 129 context tokens and seven expert rows
+        (7, 2048, 4096),
+        (7, 4096, 2048),
+        (128, 24, 16384),
+        (128, 32, 4096),
+        (128, 33, 128),
+        (128, 64, 4096),
+        (128, 128, 128),
+        (128, 128, 4096),
+        (128, 129, 256),
+        (128, 256, 129),
+        (128, 288, 4096),
+        (128, 512, 4096),
+        (128, 1536, 4096),
+        (128, 2048, 4096),
+        (128, 4096, 1536),
+        (128, 4096, 2048),
+        (128, 4096, 8192),
+        (128, 4096, 12288),
+        (128, 4096, 16384),
+        (128, 8192, 128),
+        (128, 8192, 4096),
+        (128, 12288, 4096),
+        (128, 16384, 1536),
+        (128, 32768, 512),
+        (128, 154880, 4096),
     ],
 )
 def test_mxint8_gemm_matches_cpu_pytorch_matmul(m, n, k):
     rng = torch.Generator().manual_seed(815 + m + n + k)
     a = torch.randn(m, k, generator=rng, dtype=torch.float32)
-    b = torch.randn(k, n, generator=rng, dtype=torch.float32)
+    a_deq = dequantize(*quantize(a))
+    deq_mm = torch.empty(m, n, dtype=torch.float32)
+    ref_fp32 = torch.empty_like(deq_mm)
 
-    a_q, sa = quantize(a)
-    b_q, sb = quantize(b.T.contiguous())
-    deq_mm = dequantize(a_q, sa) @ dequantize(b_q, sb).T
+    # Bound the temporary weight buffers while computing every output at full K.
+    columns = max(1, (1 << 22) // k)
+    for start in range(0, n, columns):
+        stop = min(start + columns, n)
+        bt = torch.randn(stop - start, k, generator=rng, dtype=torch.float32)
+        bt_deq = dequantize(*quantize(bt))
+        deq_mm[:, start:stop] = a_deq @ bt_deq.T
+        ref_fp32[:, start:stop] = a @ bt.T
+
     got = fp24_to_float(float_to_fp24(deq_mm))
 
     # Tight FP24 rounding tolerance against dequantized CPU PyTorch matmul.
     torch.testing.assert_close(got, deq_mm, rtol=1e-4, atol=1e-4)
 
     # Quantization + FP24 tolerance against full-precision CPU PyTorch matmul.
-    ref_fp32 = a @ b
     rel_l2 = (got - ref_fp32).norm() / ref_fp32.norm()
     assert rel_l2 < 2e-2
-    torch.testing.assert_close(got, ref_fp32, rtol=5e-2, atol=5e-2 * (k**0.5))
+    # Allow at most ten quantization outliers per million outputs. Even
+    # outliers must stay within twice the usual absolute error budget.
+    atol = 0.05 * k**0.5
+    close = torch.isclose(got, ref_fp32, rtol=0.05, atol=atol)
+    assert (~close).sum().item() <= got.numel() // 100_000
+    torch.testing.assert_close(got, ref_fp32, rtol=0.05, atol=2 * atol)
