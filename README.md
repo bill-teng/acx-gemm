@@ -1,0 +1,90 @@
+# MXINT8 GEMM for Achronix VP815
+
+This project computes C = A × B with MXINT8 inputs and packed FP24 outputs. A single generated design accepts runtime M, N, K and prefill or decode commands. The release includes RTL simulation and an AC7t1500 synthesis handoff. Physical MLP mapping, board bandwidth, and timing remain unverified.
+
+## TC32 memory topology
+
+The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS dot lane with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
+
+| Traffic | Path | Assignment |
+|---|---|---|
+| B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
+| A activation bytes | DDR4 Direct Connect | Shared 512-bit AXI4 port |
+| A and B E8M0 scales | DDR4 Direct Connect | Separate arrays at sa_base and sb_base |
+| C packed FP24 | DDR4 Direct Connect | Assumed output location, with byte strobes |
+| Remaining 16 horizontal NAPs | Unallocated | No connections in this design |
+
+[UG096, pp. 36–37](https://www.achronix.com/sites/default/files/docs/Speedster7t_DDR_User_Guide_UG096_1.pdf#page=36) describes the direct DDR4 port. [UG089, p. 15](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf#page=15) describes the horizontal NAPs. The [VP815 brief, p. 3](https://www.achronix.com/sites/default/files/docs/VectorPath_815_Accelerator_Card_Bittware_PB998_0.pdf#page=3) lists onboard DDR4 and GDDR6.
+
+[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC pair arbitrates its DDR4 requests onto one internal client. [The direct adapter](dslx/core/direct.x) rotates among 16 internal clients and aligns accesses to 64-byte lines. It serves a pair of adjacent halves from one line when possible. One transaction is outstanding on the shared DDR4 interface. Repeated activation and scale reads can limit throughput. There is no cross-TC broadcast cache.
+
+Use `Command.tc32()` to validate DDR4 offsets and split a job across up to 32 active slots. Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MLP arithmetic lanes (`lane`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `direct`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
+
+## Reproduce the run
+
+Use Python 3.12, uv, a C++ compiler, GNU Make, and Verilator. On the tested Apple Silicon host Verilator was installed with `brew install verilator`. Run from this directory.
+
+```sh
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+uv pip install -r requirements.lock
+cmake --preset sim
+cmake --build --preset sim
+ctest --preset sim
+python bench/report.py build
+python -m bench.sweep > build/bounds.csv
+```
+
+The lock records the tested Mac packages. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. For an offline build supply `-DXLS_BIN=/absolute/tool/directory` with ir_converter_main, opt_main, codegen_main and dslx_interpreter_main. The project does not require a Bazel source build.
+
+The build emits plain Verilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [lane.x](dslx/math/lane.x) and [engine.x](dslx/core/engine.x).
+
+## Arithmetic contract
+
+For each 32-element block, multiply signed bytes, including −128, and reduce exactly in 21 signed bits. For finite E8M0 bytes a and b, multiply the integer sum by 2^(a+b−266). The adjustment includes two biases of 127 and two six-bit fractional fields. Round each block to FP24, then add to the accumulator in ascending K order and round again. A pair of blocks filled with byte 64 and scale 127 produces 32, encoded as `0x420000`.
+
+FP24 uses sign, eight exponent bits with bias 127 and 15 stored fraction bits. Use nearest-even rounding, flush subnormal results to positive zero, and return signed infinity on overflow. A NaN scale or invalid sum returns `0x7fc000`. The [Python reference](reference/__init__.py) uses PyTorch for quantization and integer tensor products, plus arbitrary-precision integers for alignment. The scalar scoreboard implements the same contract independently of XLS. Quantization saturates to ±127. Raw −128 is also tested.
+
+The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/) and [Achronix UG088](https://www.achronix.com/sites/default/files/docs/Speedster7t_Machine_Learning_Processor_User_Guide_UG088.pdf) inform the model. The reduction order and special-case choices require comparison against the selected vendor configuration.
+
+## Command and memory layout
+
+In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake --preset sim -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
+
+Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [Command.split](model/dispatch.py) partitions work across ports while preserving aligned C offsets.
+
+| Base | Storage order | Stride in bytes |
+|---|---|---|
+| a_base | A rows | 32 × ceil(K / 32) |
+| b_base | B columns | 32 × ceil(K / 32) |
+| sa_base | A scales per row | 32 × ceil(K / 1024) |
+| sb_base | B scales per column | 32 × ceil(K / 1024) |
+| c_base | C rows, little-endian FP24 | 3 × N |
+
+Pad the final K block with zeros and allocate through the last aligned output beat. Writes use byte strobes. Prefill reuses B across two rows and decode reuses A across two columns. Each engine caches one beat of scales per vector and buffers two shared beats. It overlaps independent reads with pending FP24 updates. AXI uses ID zero, one outstanding transaction, one or two beats per read, and one beat per write. Reads split at 4 KiB boundaries. The testbench models transactional memory with randomized backpressure. It does not model shared NoC contention or DRAM bank timing.
+
+## Verification and coverage
+
+See [simulation results](bench/results.md) and the recorded shapes in [tests/shapes.py](tests/shapes.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Samples reset after that tile. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
+
+```sh
+GLM_OP=indexer.weights_proj ROWS=8 ctest --preset sim -R '^clocked$'
+INJECT_BIT=1 ctest --preset sim -R '^smoke$'
+```
+
+The first command checks every output on a chosen shape. `GLM_OP=all` requests full runs for the complete inventory and can take a very long time. The second command intentionally fails to verify mismatch detection. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
+
+The port sweep uses independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. It measures completed descriptor groups. It does not reconstruct one shared matrix across ports. [The analytical sweep](bench/sweep.py) varies lane count, port count, reuse, depth and outstanding requests. Its optimistic bounds assume a 200 MHz clock, 16 cycles of memory latency and four BFP8 products per MLP. Only port count and pipeline depth are build parameters. Other candidates are estimates. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
+
+## Vendor validation
+
+The exported clocked lane is an XLS behavioral implementation. The synthesis scripts target the device and allow inspection of inferred resources. The XLS ASAP7 delay model partitions logic into stages and supplies no FPGA timing guarantee.
+
+To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `lane` with the same pins as `build/clocked/lane.v`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
+
+```sh
+cmake --preset sim -DVENDOR_LANE=/absolute/path/to/lane.v
+cmake --build --preset sim --target vendor_check
+```
+
+The optional target substitutes that file only in the verification build. It was exercised with a second XLS pipeline depth. No proprietary model is bundled. A vendor primitive adapter, ACE license, VP815 board shell and NoC bindings are site-specific.
