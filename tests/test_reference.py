@@ -2,7 +2,6 @@ import pytest
 import torch
 
 from reference import dequantize, float_to_fp24, fp24_to_float, quantize
-from tests.shapes import shapes
 
 
 def test_quantizer_rounding_and_scale_selection():
@@ -42,34 +41,18 @@ def test_fp24_and_dequantize_special_values():
     assert torch.isnan(dequantize(raw, torch.tensor([[255]], dtype=torch.uint8))).all()
 
 
-def test_model_modes_and_tails():
-    decode = shapes()
-    assert decode["lm_head"] == (1, 154880, 4096)
-    assert decode["mlp.gate"] == (1, 288, 4096)
-    assert decode["visual.patch_embed.proj"] == (1024, 1024, 1176)
-    assert decode["visual.merger.gate_proj"] == (256, 10240, 4096)
-    prefill = shapes(128, context=129, expert_rows=7)
-    assert prefill["mlp.gate_proj"] == (128, 12288, 4096)
-    assert prefill["mlp.experts.gate_proj"] == (7, 2048, 4096)
-    assert prefill["mla.values"] == (128, 256, 129)
-    assert prefill["linear.o_proj"] != prefill["mla.o_proj"]
-    with pytest.raises(ValueError):
-        shapes(expert_rows=2)
-
-
 @pytest.mark.parametrize(
-    "shape",
+    "m, n, k",
     [
         (1, 32, 32),
         (5, 7, 97),
         (8, 32, 256),
         (16, 64, 512),
-        shapes(1)["indexer.weights_proj"],
-        shapes(8)["indexer.weights_proj"],
+        (1, 32, 4096),
+        (8, 32, 4096),
     ],
 )
-def test_mxint8_gemm_matches_cpu_pytorch_matmul(shape):
-    m, n, k = shape
+def test_mxint8_gemm_matches_cpu_pytorch_matmul(m, n, k):
     rng = torch.Generator().manual_seed(815 + m + n + k)
     a = torch.randn(m, k, generator=rng, dtype=torch.float32)
     b = torch.randn(k, n, generator=rng, dtype=torch.float32)

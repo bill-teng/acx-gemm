@@ -110,7 +110,7 @@ Pad the final K block with zeros and allocate through the last aligned output be
 
 ## Verification and coverage
 
-See [simulation results](bench/results.md) and the recorded shapes in [tests/shapes.py](tests/shapes.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Samples reset after that tile. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
+See [simulation results](bench/results.md) and the CPU GEMM cases in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Samples reset after that tile. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
 
 ```sh
 GLM_OP=indexer.weights_proj ROWS=8 ctest --preset sim -R '^clocked$'
