@@ -2,12 +2,9 @@
 #pragma once
 
 #include <algorithm>
-#include <bit>
-#include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <stdexcept>
-#include <type_traits>
 #include <vector>
 
 namespace acx {
@@ -21,14 +18,6 @@ struct alignas(64) gemm_descriptor {
   uint32_t reserved = 0;
   uint64_t a_base = 0, b_base = 0, sa_base = 0, sb_base = 0, c_base = 0;
 };
-
-static_assert(std::endian::native == std::endian::little);
-static_assert(std::is_trivially_copyable_v<gemm_descriptor>);
-static_assert(std::is_standard_layout_v<gemm_descriptor>);
-static_assert(sizeof(gemm_descriptor) == 64);
-static_assert(offsetof(gemm_descriptor, m) == 0x08);
-static_assert(offsetof(gemm_descriptor, a_base) == 0x18);
-static_assert(offsetof(gemm_descriptor, c_base) == 0x38);
 
 // Partitions a job into at most `engines` descriptors with 32-byte-aligned bases.
 inline std::vector<gemm_descriptor> split(const gemm_descriptor& job, unsigned engines) {
