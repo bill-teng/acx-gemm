@@ -103,7 +103,6 @@ fn fetch<TC: bool>(queue_base: u64, count: u32) -> State {
     State { phase: if valid { FETCH } else { ERROR }, queue_base, count, ..zero!<State>() }
 }
 
-// Decodes a descriptor from its two beats and starts the job.
 fn begin_job<TC: bool>(s: State, low: Beat, high: Beat) -> State {
     let kernel = low as u32;
     let decode = (low >> u32:32) as u32;
