@@ -120,10 +120,10 @@ add_custom_target(report
 set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
-xls_compile(SOURCE dslx/core/direct.x OUTPUT "${tc_dir}/direct.sv")
+xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
 configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
 configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
-set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/direct.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
+set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
 if(VERILATOR)
   set(TC_LINT COMMAND "${VERILATOR}" --lint-only --top-module gemm_array
     ${tc_rtl} "${tc_dir}/mac.sv")
