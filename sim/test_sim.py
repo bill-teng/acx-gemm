@@ -1,0 +1,51 @@
+"""Run the cocotb tests against simulations that CMake already built.
+
+Each target has a manifest in build/sim/<name>.json. Nothing here compiles HDL.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from cocotb_tools.runner import get_runner
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = Path(os.environ.get("BUILD_DIR", ROOT / "build")).resolve()
+
+
+def manifest(name: str) -> dict:
+    path = BUILD / "sim" / f"{name}.json"
+    assert path.is_file(), f"Missing {path}; run cmake --build first"
+    return json.loads(path.read_text())
+
+
+def run(name: str, testcase: str | None = None, **extra_env: str) -> None:
+    target = manifest(name)
+    results = Path(target["results"])
+    results.unlink(missing_ok=True)
+    # Verilator calls every trace dump.vcd, so name each one after its simulation.
+    trace = ["--trace-file", f"{name}.vcd"] if target["sim"] == "verilator" else []
+    # cocotb gives the simulator's own Python this path, whatever PYTHONPATH says.
+    sys.path.insert(0, str(BUILD / "host"))
+    get_runner(target["sim"]).test(
+        test_module=target["module"],
+        hdl_toplevel=target["top"],
+        hdl_toplevel_lang="verilog",
+        build_dir=target["build_dir"],
+        test_dir=target["rtl_dir"],
+        testcase=testcase,
+        test_args=trace,
+        waves=target["waves"],
+        results_xml=str(results),
+        extra_env={
+            **target["env"],
+            "SIM_TOP": target["top"],
+            "REPORT": str(Path(target["rtl_dir"]) / "performance.json"),
+            **extra_env,
+        },
+    )
+
+
+def test_smoke():
+    run("smoke")
