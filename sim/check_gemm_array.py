@@ -1,23 +1,15 @@
-"""Run several AXI masters at once, then check how the port count scales."""
+"""Check that the ports of an array divide each job and build one C together."""
 
-import acx
 import cocotb
 import cocotb.clock
-import cocotb.triggers
-from check_gemm import QUEUE, Port, check_cycles, execute, reset, shapes
+from check_gemm import Port, check_cycles, execute, reset, shapes
 
-# Cycles without stalls until the slowest port finishes, by decode mode and port count.
-CYCLE_LIMITS = {
-    (False, 1): 15808,
-    (False, 2): 7972,
-    (False, 4): 4372,
-    (True, 1): 3862,
-    (True, 2): 1934,
-    (True, 4): 970,
-}
+# Cycles without stalls until the slowest of four ports finishes, by decode mode.
+PORTS = 4
+CYCLE_LIMITS = {False: 4496, True: 974}
 
 
-async def start(d) -> None:
+async def start(d) -> list[Port]:
     await reset(d)
     cocotb.start_soon(
         cocotb.clock.Clock(d.clk, 3332, unit="ps").start(start_high=False)
@@ -26,56 +18,39 @@ async def start(d) -> None:
         cocotb.start_soon(
             cocotb.clock.Clock(d.mlp_clk, 1666, unit="ps").start(start_high=False)
         )
-
-
-async def run_ports(d, shadow, requests, stalls, seed=815) -> int:
-    """Run one (size, decode, parts) request per port, each from its own queue address.
-
-    Return the slowest port's cycles.
-    """
-    jobs = [
-        cocotb.start_soon(
-            execute(
-                Port(d, i, shadow),
-                size,
-                decode,
-                stalls,
-                seed=seed + i,
-                parts=parts,
-                queue_base=QUEUE * (1 + i),
-            )
-        )
-        for i, (size, decode, parts) in enumerate(requests)
-    ]
-    await cocotb.triggers.Combine(*jobs)
-    return max(job.result()["cycles"] for job in jobs)
-
-
-@cocotb.test()
-async def independent_ports(d):
-    """Ports run different queues and modes, then swap modes without a reset."""
-    await start(d)
     shadow = {}
-    for swap in (False, True):
-        requests = [
-            ((1 + i, 32, 65), bool(i % 2) != swap, 1 + i) for i in range(len(d.start))
-        ]
-        await run_ports(d, shadow, requests, True, seed=815 + swap)
+    return [Port(d, i, shadow) for i in range(len(d.arvalid))]
 
 
 @cocotb.test()
-@cocotb.parametrize(decode=[False, True], ports=[1, 2, 4], stalls=[False, True])
-async def port_scaling(d, decode, ports, stalls):
-    """Split equal work across ports with independent memory banks.
+@cocotb.parametrize(decode=[False, True])
+async def shared_job(d, decode):
+    """More rows than ports, fewer rows than ports, then too little work to go around."""
+    ports = await start(d)
+    count = len(ports)
+    for size in ((2 * count + 1, 3, 65), (1, 2 * count + 1, 65), (1, 1, 33)):
+        await execute(d, size, decode, True, ports=ports)
+    await execute(d, (3, 32, 65), decode, True, jobs=3, ports=ports)
+
+
+@cocotb.test()
+@cocotb.parametrize(fault=["read", "write", "descriptor"])
+async def one_port_fails(d, fault):
+    """Only port 0 has work, so a bus fault there must still fail the whole array."""
+    ports = await start(d)
+    await execute(d, (1, 1, 32), True, True, fault, ports=ports)
+    await execute(d, (5, 3, 65), False, True, ports=ports)
+
+
+@cocotb.test()
+@cocotb.parametrize(decode=[False, True], stalls=[False, True])
+async def port_scaling(d, decode, stalls):
+    """Time one job across every port. Each port has its own memory bank.
 
     No shared-NoC timing is assumed.
     """
-    if ports > len(d.start):
-        cocotb.pass_test(f"built with {len(d.start)} ports")
-    await start(d)
+    ports = await start(d)
     size = shapes(1 if decode else 4)["linear.state_read"]
-    parts = acx.gemm_descriptor(*size, decode).split(ports)
-    requests = [((part.m, part.n, part.k), decode, 1) for part in parts]
-    assert len(requests) == ports
-    cycles = await run_ports(d, {}, requests, stalls)
-    check_cycles(cycles, CYCLE_LIMITS[decode, ports], stalls)
+    result = await execute(d, size, decode, stalls, ports=ports)
+    limit = CYCLE_LIMITS[decode] if len(ports) == PORTS else None
+    check_cycles(result["cycles"], limit, stalls)

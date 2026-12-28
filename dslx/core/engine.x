@@ -7,6 +7,12 @@ pub struct Command {
     count: u32,
 }
 
+// This engine's place among those that share a queue. Tied to build-time constants.
+pub struct Slot {
+    index: u32,
+    engines: u32,
+}
+
 // The operands of one descriptor. host/gemm.hpp defines the format in memory.
 pub struct Job {
     decode: bool,
@@ -88,11 +94,30 @@ fn stride(c: Job) -> u64 { (blocks(c) as u64) << u32:5 }
 fn scale_stride(c: Job) -> u64 { ((blocks(c) as u64) + u64:31) & !u64:31 }
 fn inner_count(c: Job) -> u32 { if c.decode { c.n } else { c.m } }
 fn outer_count(c: Job) -> u32 { if c.decode { c.m } else { c.n } }
-fn has_second(s: State) -> bool { s.inner + u32:1 < inner_count(s.cfg) }
 fn row_bytes(c: Job) -> u64 { (c.n as u64) * u64:3 }
 fn c_step(c: Job) -> u64 { if c.decode { u64:3 } else { row_bytes(c) } }
-fn c_offset(s: State) -> u64 {
-    if s.write_second { s.c_addr + c_step(s.cfg) } else { s.c_addr }
+fn c_outer_step(c: Job) -> u64 { if c.decode { row_bytes(c) } else { u64:3 } }
+
+// Engines take turns by row, or by column if there are too few rows to go around.
+// One of the two loops steps through this engine's turns, and the other through every index.
+fn by_rows(c: Job, slot: Slot) -> bool { c.m >= slot.engines || c.m >= c.n }
+fn loop_slot(slot: Slot, shared: bool) -> Slot {
+    if shared { slot } else { Slot { index: u32:0, engines: u32:1 } }
+}
+fn inner_slot(c: Job, slot: Slot) -> Slot { loop_slot(slot, by_rows(c, slot) != c.decode) }
+fn outer_slot(c: Job, slot: Slot) -> Slot { loop_slot(slot, by_rows(c, slot) == c.decode) }
+fn has_second(s: State, slot: Slot) -> bool {
+    inner_count(s.cfg) - s.inner > inner_slot(s.cfg, slot).engines
+}
+fn second_offset(s: State, slot: Slot) -> u64 {
+    (inner_slot(s.cfg, slot).engines as u64) * stride(s.cfg)
+}
+fn c_offset(s: State, slot: Slot) -> u64 {
+    if s.write_second {
+        s.c_addr + (inner_slot(s.cfg, slot).engines as u64) * c_step(s.cfg)
+    } else {
+        s.c_addr
+    }
 }
 
 // Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
@@ -102,7 +127,32 @@ fn fetch<TC: bool>(queue_base: u64, count: u32) -> State {
     State { phase: if valid { FETCH } else { ERROR }, queue_base, count, ..zero!<State>() }
 }
 
-fn begin_job<TC: bool>(s: State, low: Beat, high: Beat) -> State {
+// Moves on to the next descriptor, if there is one.
+fn finish_job<TC: bool>(s: State) -> State {
+    if s.count > u32:1 {
+        fetch<TC>(s.queue_base + DESCRIPTOR_BYTES, s.count - u32:1)
+    } else {
+        State { phase: DONE, ..s }
+    }
+}
+
+// Points the inner loop at this engine's first row or column.
+fn begin_inner(s: State, slot: Slot) -> State {
+    let first = inner_slot(s.cfg, slot).index;
+    let (unique, unique_scale) =
+        if s.cfg.decode { (s.cfg.b_base, s.cfg.sb_base) } else { (s.cfg.a_base, s.cfg.sa_base) };
+    State {
+        phase: REQUEST, stream: COMMON_SCALE, inner: first, block: u32:0,
+        unique_addr: unique + (first as u64) * stride(s.cfg),
+        unique_scale_addr: unique_scale + (first as u64) * scale_stride(s.cfg),
+        c_addr: s.c_origin + (first as u64) * c_step(s.cfg),
+        sum0: u24:0, sum1: u24:0,
+        write_second: false, split: false, aw_done: false, w_done: false,
+        ..s
+    }
+}
+
+fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
     let kernel = low as u32;
     let decode = (low >> u32:32) as u32;
     let reserved = (low >> u32:160) as u32;
@@ -123,16 +173,23 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat) -> State {
     let valid = (kernel == GEMM) && (decode <= u32:1) && (reserved == u32:0) &&
                 (c.m != u32:0) && (c.n != u32:0) && (c.k != u32:0) &&
                 ((base_bits as u5) == u5:0) && dc_ok;
-    State {
-        phase: if valid { REQUEST } else { ERROR },
-        cfg: c,
-        common_addr: if c.decode { c.a_base } else { c.b_base },
-        unique_addr: if c.decode { c.b_base } else { c.a_base },
-        common_scale_addr: if c.decode { c.sa_base } else { c.sb_base },
-        unique_scale_addr: if c.decode { c.sb_base } else { c.sa_base },
-        c_origin: c.c_base, c_addr: c.c_base,
+    let first = outer_slot(c, slot).index;
+    let (common, common_scale) =
+        if c.decode { (c.a_base, c.sa_base) } else { (c.b_base, c.sb_base) };
+    let job = State {
+        cfg: c, outer: first,
+        common_addr: common + (first as u64) * stride(c),
+        common_scale_addr: common_scale + (first as u64) * scale_stride(c),
+        c_origin: c.c_base + (first as u64) * c_outer_step(c),
         queue_base: s.queue_base, count: s.count,
         ..zero!<State>()
+    };
+    if !valid {
+        State { phase: ERROR, ..job }
+    } else if first < outer_count(c) && inner_slot(c, slot).index < inner_count(c) {
+        begin_inner(job, slot)
+    } else {
+        finish_job<TC>(job)
     }
 }
 
@@ -140,24 +197,28 @@ fn scale_byte(word: Beat, index: u5) -> u8 {
     (word >> ((index as u32) << u32:3)) as u8
 }
 
-fn read_addr(s: State) -> u64 {
+fn read_addr(s: State, slot: Slot) -> u64 {
     let scale_off = ((s.block >> u32:5) as u64) << u32:5;
     let data_off = (s.block as u64) << u32:5;
     match s.stream {
         COMMON_SCALE => s.common_scale_addr + scale_off,
         FIRST_SCALE => s.unique_scale_addr + scale_off,
-        SECOND_SCALE => s.unique_scale_addr + scale_stride(s.cfg) + scale_off,
+        SECOND_SCALE => {
+            let step = inner_slot(s.cfg, slot).engines as u64;
+            s.unique_scale_addr + step * scale_stride(s.cfg) + scale_off
+        },
         COMMON => s.common_addr + data_off,
         FIRST => s.unique_addr + data_off,
-        _ => s.unique_addr + stride(s.cfg) + data_off,
+        _ => s.unique_addr + second_offset(s, slot) + data_off,
     }
 }
 
-fn read_is_two_beats(s: State) -> bool {
+fn read_is_two_beats(s: State, slot: Slot) -> bool {
     let data_off = (s.block as u64) << u32:5;
     let common_ok = ((s.common_addr + data_off) & u64:4095) <= u64:4032;
     let first_ok = ((s.unique_addr + data_off) & u64:4095) <= u64:4032;
-    let second_ok = !has_second(s) || (((s.unique_addr + stride(s.cfg) + data_off) & u64:4095) <= u64:4032);
+    let second_addr = s.unique_addr + second_offset(s, slot) + data_off;
+    let second_ok = !has_second(s, slot) || ((second_addr & u64:4095) <= u64:4032);
     (s.stream == COMMON || s.stream == FIRST || s.stream == SECOND) &&
     (s.block + u32:1 < blocks(s.cfg)) &&
     ((s.block & u32:31) != u32:31) &&
@@ -169,8 +230,8 @@ fn read_is_weight(s: State) -> bool {
     else { s.stream == COMMON }
 }
 
-fn write_lane(s: State) -> (u64, Beat, u32, bool) {
-    let offset = c_offset(s);
+fn write_lane(s: State, slot: Slot) -> (u64, Beat, u32, bool) {
+    let offset = c_offset(s, slot);
     let lane = (offset & u64:31) as u32;
     let value = if s.write_second { s.sum1 } else { s.sum0 };
     if !s.split {
@@ -213,7 +274,7 @@ fn retire_lane(s: State, result: u24) -> State {
     }
 }
 
-fn after_beat(s: State) -> State {
+fn after_beat(s: State, slot: Slot) -> State {
     let next_block = s.block + u32:1;
     let more_blocks = next_block < blocks(s.cfg);
     if !s.beat1 && s.two_beats {
@@ -223,7 +284,7 @@ fn after_beat(s: State) -> State {
         let pair_done_block = s.block + u32:1;
         match s.stream {
             FIRST => {
-                if has_second(s) {
+                if has_second(s, slot) {
                     State { phase: REQUEST, stream: SECOND, block: base_block, beat1: false, ..s }
                 } else if more_blocks {
                     let need_scale = (pair_done_block & u32:31) == u32:0;
@@ -252,20 +313,20 @@ fn after_beat(s: State) -> State {
     }
 }
 
-fn after_write(s: State) -> State {
-    let (_, _, _, needs_split) = write_lane(s);
+fn after_write<TC: bool>(s: State, slot: Slot) -> State {
+    let (_, _, _, needs_split) = write_lane(s, slot);
     if needs_split {
         State { phase: WRITE, split: true, aw_done: false, w_done: false, ..s }
-    } else if !s.write_second && has_second(s) {
+    } else if !s.write_second && has_second(s, slot) {
         State { phase: WRITE, write_second: true, split: false, aw_done: false, w_done: false, ..s }
     } else {
-        let step_in = if has_second(s) { u32:2 } else { u32:1 };
-        let next_inner = s.inner + step_in;
-        if next_inner < inner_count(s.cfg) {
+        let engines = inner_slot(s.cfg, slot).engines;
+        let step_in = if has_second(s, slot) { engines << u32:1 } else { engines };
+        if inner_count(s.cfg) - s.inner > step_in {
             State {
                 phase: REQUEST,
                 stream: if blocks(s.cfg) > u32:32 { COMMON_SCALE } else { FIRST_SCALE },
-                inner: next_inner, block: u32:0,
+                inner: s.inner + step_in, block: u32:0,
                 unique_addr: s.unique_addr + (step_in as u64) * stride(s.cfg),
                 unique_scale_addr: s.unique_scale_addr + (step_in as u64) * scale_stride(s.cfg),
                 c_addr: s.c_addr + (step_in as u64) * c_step(s.cfg),
@@ -274,37 +335,34 @@ fn after_write(s: State) -> State {
                 ..s
             }
         } else {
-            let next_outer = s.outer + u32:1;
-            if next_outer < outer_count(s.cfg) {
-                let next_c = s.c_origin + (if s.cfg.decode { row_bytes(s.cfg) } else { u64:3 });
-                State {
-                    phase: REQUEST, stream: COMMON_SCALE,
-                    outer: next_outer, inner: u32:0, block: u32:0,
-                    common_addr: s.common_addr + stride(s.cfg),
-                    unique_addr: if s.cfg.decode { s.cfg.b_base } else { s.cfg.a_base },
-                    common_scale_addr: s.common_scale_addr + scale_stride(s.cfg),
-                    unique_scale_addr: if s.cfg.decode { s.cfg.sb_base } else { s.cfg.sa_base },
-                    c_origin: next_c, c_addr: next_c,
-                    sum0: u24:0, sum1: u24:0,
-                    write_second: false, split: false, aw_done: false, w_done: false,
+            let step_out = outer_slot(s.cfg, slot).engines;
+            if outer_count(s.cfg) - s.outer > step_out {
+                begin_inner(State {
+                    outer: s.outer + step_out,
+                    common_addr: s.common_addr + (step_out as u64) * stride(s.cfg),
+                    common_scale_addr:
+                        s.common_scale_addr + (step_out as u64) * scale_stride(s.cfg),
+                    c_origin: s.c_origin + (step_out as u64) * c_outer_step(s.cfg),
                     ..s
-                }
+                }, slot)
             } else {
-                State { phase: DONE, write_second: false, split: false, aw_done: false, w_done: false, ..s }
+                finish_job<TC>(s)
             }
         }
     }
 }
 
+// Holds the result of a queue until all_done, when every engine that shares it has finished.
 fn step<CLOCKED: bool, TC: bool>(
-    s: State, cmd: Command, bus: BusIn, result: u24, result_valid: bool,
+    s: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    result_valid: bool,
 ) -> (State, BusOut, bool, bool) {
     let lane_done = s.pending && (!CLOCKED || result_valid);
     let st0 = if lane_done { retire_lane(s, result) } else { s };
     let launch = CLOCKED && st0.pending && !st0.submitted;
     let st1 = if launch { State { submitted: true, ..st0 } } else { st0 };
 
-    let (w_addr, w_data, w_strb, _) = write_lane(st1);
+    let (w_addr, w_data, w_strb, _) = write_lane(st1, slot);
     let need_lane_free = st1.phase == RECEIVE && (st1.stream == FIRST || st1.stream == SECOND);
     let rready = (st1.phase == RECEIVE && (!need_lane_free || !st1.pending)) ||
                  st1.phase == DRAIN || st1.phase == LOAD;
@@ -322,8 +380,8 @@ fn step<CLOCKED: bool, TC: bool>(
         done: st1.phase == DONE || failed,
         error: failed,
         arvalid,
-        araddr: if fetching { st1.queue_base } else if arvalid { read_addr(st1) } else { u64:0 },
-        arlen: if fetching || (arvalid && read_is_two_beats(st1)) { u8:1 } else { u8:0 },
+        araddr: if fetching { st1.queue_base } else if arvalid { read_addr(st1, slot) } else { u64:0 },
+        arlen: if fetching || (arvalid && read_is_two_beats(st1, slot)) { u8:1 } else { u8:0 },
         rready,
         awvalid,
         awaddr: if awvalid { w_addr } else { u64:0 },
@@ -344,11 +402,11 @@ fn step<CLOCKED: bool, TC: bool>(
             } else if !st1.beat1 {
                 State { common0: bus.rdata, beat1: true, ..st1 }
             } else {
-                begin_job<TC>(st1, st1.common0, bus.rdata)
+                begin_job<TC>(st1, st1.common0, bus.rdata, slot)
             }
         },
         REQUEST => if bus.arready {
-            State { phase: RECEIVE, two_beats: read_is_two_beats(st1), beat1: false, ..st1 }
+            State { phase: RECEIVE, two_beats: read_is_two_beats(st1, slot), beat1: false, ..st1 }
         } else { st1 },
         RECEIVE => {
             if !rready || !bus.rvalid {
@@ -364,7 +422,7 @@ fn step<CLOCKED: bool, TC: bool>(
                         },
                         FIRST_SCALE => State {
                             phase: REQUEST,
-                            stream: if has_second(st1) { SECOND_SCALE } else { COMMON },
+                            stream: if has_second(st1, slot) { SECOND_SCALE } else { COMMON },
                             first_scale: bus.rdata, ..st1
                         },
                         SECOND_SCALE => State {
@@ -384,11 +442,11 @@ fn step<CLOCKED: bool, TC: bool>(
                         },
                         FIRST => {
                             let common = if st1.beat1 { st1.common1 } else { st1.common0 };
-                            after_beat(load_lane(st1, common, bus.rdata, false))
+                            after_beat(load_lane(st1, common, bus.rdata, false), slot)
                         },
                         _ => {
                             let common = if st1.beat1 { st1.common1 } else { st1.common0 };
-                            after_beat(load_lane(st1, common, bus.rdata, true))
+                            after_beat(load_lane(st1, common, bus.rdata, true), slot)
                         },
                     }
                 }
@@ -406,45 +464,47 @@ fn step<CLOCKED: bool, TC: bool>(
         },
         RESPONSE => if !bus.bvalid { st1 }
                     else if bus.bresp != u2:0 { State { phase: ERROR, ..st1 } }
-                    else {
-                        let st2 = after_write(st1);
-                        if st2.phase == DONE && st1.count > u32:1 {
-                            fetch<TC>(st1.queue_base + DESCRIPTOR_BYTES, st1.count - u32:1)
-                        } else { st2 }
-                    },
+                    else { after_write<TC>(st1, slot) },
         DRAIN => if bus.rvalid && bus.rlast { State { phase: ERROR, ..st1 } } else { st1 },
-        _ => if !cmd.start && !st1.pending { zero!<State>() } else { st1 },
+        _ => if !cmd.start && !st1.pending && all_done { zero!<State>() } else { st1 },
     };
 
     (next, bus_out, launch, st1.phase == REQUEST && read_is_weight(st1))
 }
 
-pub fn engine(state: State, cmd: Command, bus: BusIn, result: u24) -> (State, BusOut) {
-    let (ns, bus_out, _, _) = step<false, false>(state, cmd, bus, result, true);
+pub fn engine(
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+) -> (State, BusOut) {
+    let (ns, bus_out, _, _) = step<false, false>(state, cmd, slot, all_done, bus, result, true);
     (ns, bus_out)
 }
 
 pub fn scheduled(
-    state: State, cmd: Command, bus: BusIn, result: u24, result_valid: bool,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    result_valid: bool,
 ) -> (State, BusOut, bool) {
-    let (ns, bus_out, launch, _) = step<true, false>(state, cmd, bus, result, result_valid);
+    let (ns, bus_out, launch, _) =
+        step<true, false>(state, cmd, slot, all_done, bus, result, result_valid);
     (ns, bus_out, launch)
 }
 
 pub fn tc_engine(
-    state: State, cmd: Command, bus: BusIn, result: u24, result_valid: bool,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    result_valid: bool,
 ) -> (State, BusOut, bool, bool) {
-    step<true, true>(state, cmd, bus, result, result_valid)
+    step<true, true>(state, cmd, slot, all_done, bus, result, result_valid)
 }
+
+const ALONE = Slot { index: u32:0, engines: u32:1 };
 
 #[test]
 fn test_error_waits_for_pending_lane() {
     let busy = State { phase: ERROR, pending: true, submitted: true, ..zero!<State>() };
-    let (waiting, bus, _) = scheduled(busy, zero!<Command>(), zero!<BusIn>(), u24:0, false);
+    let (waiting, bus, _) = scheduled(busy, zero!<Command>(), ALONE, true, zero!<BusIn>(), u24:0, false);
     assert_eq((waiting.phase, waiting.pending), (ERROR, true));
     assert_eq((bus.ready, bus.done, bus.error), (false, false, false));
 
-    let (idle, bus, _) = scheduled(waiting, zero!<Command>(), zero!<BusIn>(), u24:0x3f8000, true);
+    let (idle, bus, _) = scheduled(waiting, zero!<Command>(), ALONE, true, zero!<BusIn>(), u24:0x3f8000, true);
     assert_eq(idle, zero!<State>());
     assert_eq((bus.ready, bus.done, bus.error), (false, true, true));
 }
@@ -454,7 +514,7 @@ const LOW = u32:0x22 ++ u32:0x2220 ++ u32:0 ++ u32:97 ++ u32:11 ++ u32:3 ++ u32:
 const HIGH = u64:0x60 ++ u64:0x80 ++ u64:0xa0 ++ u64:0xc0;
 
 fn tc_step(s: State, cmd: Command, bus: BusIn) -> (State, BusOut, bool, bool) {
-    tc_engine(s, cmd, bus, u24:0, false)
+    tc_engine(s, cmd, ALONE, true, bus, u24:0, false)
 }
 
 fn load(low: Beat, high: Beat) -> State {
@@ -516,7 +576,7 @@ fn test_rejects_bad_queues() {
     assert_eq(start(u64:1 << u32:40, u32:1), ERROR);
     // Only TC engines limit the address.
     let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
-    let (s, _, _) = scheduled(zero!<State>(), cmd, zero!<BusIn>(), u24:0, false);
+    let (s, _, _) = scheduled(zero!<State>(), cmd, ALONE, true, zero!<BusIn>(), u24:0, false);
     assert_eq(s.phase, FETCH);
 }
 
@@ -544,4 +604,65 @@ fn test_fetch_error_drains_the_burst() {
     assert_eq(s.phase, DRAIN);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), BusIn { rlast: true, ..bad });
     assert_eq(s.phase, ERROR);
+}
+
+// Counts the C words that one engine writes, and adds up their offsets into C.
+fn share(m: u32, n: u32, decode: bool, slot: Slot) -> (u32, u64) {
+    let shape = n ++ m ++ (decode as u32) ++ GEMM;
+    let s = State { phase: LOAD, count: u32:1, ..zero!<State>() };
+    let s = begin_job<true>(s, (u32:1 as uN[128]) ++ shape, Beat:0, slot);
+    let (_, words, sum) = for (_, (s, words, sum)) in u32:0..u32:64 {
+        if s.phase == DONE {
+            (s, words, sum)
+        } else {
+            let (_, _, _, crosses) = write_lane(s, slot);
+            let (words, sum) =
+                if crosses { (words, sum) } else { (words + u32:1, sum + c_offset(s, slot)) };
+            (after_write<true>(s, slot), words, sum)
+        }
+    }((s, u32:0, u64:0));
+    (words, sum)
+}
+
+fn check_shares<ENGINES: u32>(m: u32, n: u32, decode: bool, most: u32) {
+    let (words, sum) = for (index, (words, sum)) in u32:0..ENGINES {
+        let (w, o) = share(m, n, decode, Slot { index, engines: ENGINES });
+        assert_lt(w, most + u32:1);
+        (words + w, sum + o)
+    }((u32:0, u64:0));
+    let all = (m * n) as u64;
+    assert_eq((words, sum), (m * n, u64:3 * all * (all - u64:1) / u64:2));
+}
+
+#[test]
+fn test_engines_share_a_job() {
+    for (decode, ()) in [false, true] {
+        check_shares<u32:1>(u32:3, u32:7, decode, u32:21);
+        check_shares<u32:3>(u32:4, u32:5, decode, u32:10);  // By row, two rows at most
+        check_shares<u32:4>(u32:3, u32:9, decode, u32:9);  // By column, three at most
+        check_shares<u32:5>(u32:2, u32:2, decode, u32:2);  // More engines than rows
+        check_shares<u32:32>(u32:1, u32:40, decode, u32:2);
+    }(())
+}
+
+#[test]
+fn test_engine_without_a_share_skips_the_job() {
+    let slot = Slot { index: u32:40, engines: u32:41 };
+    let s = State { phase: LOAD, queue_base: u64:64, count: u32:2, ..zero!<State>() };
+    let s = begin_job<true>(s, LOW, HIGH, slot);
+    assert_eq(s, State { phase: FETCH, queue_base: u64:128, count: u32:1, ..zero!<State>() });
+    assert_eq(begin_job<true>(s, LOW, HIGH, slot).phase, DONE);
+}
+
+#[test]
+fn test_result_waits_for_every_engine() {
+    for (phase, ()) in [DONE, ERROR] {
+        let ended = State { phase, ..zero!<State>() };
+        let pins = zero!<Command>();
+        let (s, bus, _) =
+            scheduled(ended, pins, ALONE, false, zero!<BusIn>(), u24:0, false);
+        assert_eq((s, bus.ready, bus.done, bus.error), (ended, false, true, phase == ERROR));
+        let (s, _, _) = scheduled(ended, pins, ALONE, true, zero!<BusIn>(), u24:0, false);
+        assert_eq(s, zero!<State>());
+    }(())
 }

@@ -4,9 +4,9 @@ module gemm_array #(
   input wire clk,
   input wire mlp_clk,
   input wire rst,
-  input wire [PORTS-1:0] start,
-  input wire [PORTS*64-1:0] queue_base,
-  input wire [PORTS*32-1:0] count,
+  input wire start,
+  input wire [63:0] queue_base,
+  input wire [31:0] count,
   input wire [PORTS-1:0] arready,
   input wire [PORTS-1:0] rvalid,
   input wire [PORTS*256-1:0] rdata,
@@ -18,9 +18,9 @@ module gemm_array #(
   input wire [PORTS*2-1:0] bresp,
   input wire [PORTS-1:0] rid,
   input wire [PORTS-1:0] bid,
-  output wire [PORTS-1:0] ready,
-  output wire [PORTS-1:0] done,
-  output wire [PORTS-1:0] error,
+  output wire ready,
+  output wire done,
+  output wire error,
   output wire [PORTS-1:0] arvalid,
   output wire [PORTS*64-1:0] araddr,
   output wire [PORTS*8-1:0] arlen,
@@ -48,15 +48,20 @@ module gemm_array #(
   output wire [PORTS*4-1:0] arqos,
   output wire [PORTS*4-1:0] awqos
 );
+  wire [PORTS-1:0] engine_ready, engine_done, engine_error;
+  assign ready = &engine_ready;
+  assign done = &engine_done;
+  assign error = done && |engine_error;
   genvar i;
   generate for (i=0; i<PORTS; i=i+1) begin: port
-    gemm core(
+    gemm #(.INDEX(i), .ENGINES(PORTS)) core(
       .clk(clk),
       .mlp_clk(mlp_clk),
       .rst(rst),
-      .start(start[i*1 +: 1]),
-      .queue_base(queue_base[i*64 +: 64]),
-      .count(count[i*32 +: 32]),
+      .start(start),
+      .queue_base(queue_base),
+      .count(count),
+      .all_done(done),
       .arready(arready[i*1 +: 1]),
       .rvalid(rvalid[i*1 +: 1]),
       .rdata(rdata[i*256 +: 256]),
@@ -68,9 +73,9 @@ module gemm_array #(
       .bresp(bresp[i*2 +: 2]),
       .rid(rid[i*1 +: 1]),
       .bid(bid[i*1 +: 1]),
-      .ready(ready[i*1 +: 1]),
-      .done(done[i*1 +: 1]),
-      .error(error[i*1 +: 1]),
+      .ready(engine_ready[i]),
+      .done(engine_done[i]),
+      .error(engine_error[i]),
       .arvalid(arvalid[i*1 +: 1]),
       .araddr(araddr[i*64 +: 64]),
       .arlen(arlen[i*8 +: 8]),
