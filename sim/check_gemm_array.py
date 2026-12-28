@@ -8,7 +8,7 @@ import cocotb
 import cocotb.clock
 import cocotb.triggers
 import torch
-from check_gemm import Port, execute, reset, shapes
+from check_gemm import QUEUE, Port, execute, reset, shapes
 
 
 @cocotb.test()
@@ -25,7 +25,15 @@ async def ports(d):
     shadow = {}
     jobs = [
         cocotb.start_soon(
-            execute(Port(d, i, shadow), (2, 3 + i, 65), bool(i % 2), True, seed=815 + i)
+            execute(
+                Port(d, i, shadow),
+                (1 + i, 32, 65),
+                bool(i % 2),
+                True,
+                seed=815 + i,
+                parts=1 + i,
+                queue_base=QUEUE * (1 + i),
+            )
         )
         for i in range(len(d.start))
     ]

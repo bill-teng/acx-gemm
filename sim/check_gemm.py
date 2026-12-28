@@ -15,7 +15,6 @@ from reference import gemm, quantize
 AXI_SIZE = 5
 BEAT_BYTES = 1 << AXI_SIZE
 BURST_BOUNDARY = 4096
-# The queue starts at QUEUE and the operands at OPERANDS.
 DESCRIPTOR_BYTES = 64
 QUEUE = 64
 OPERANDS = 4064
@@ -140,7 +139,17 @@ async def tick(d):
     await Timer(1, unit="ns")
 
 
-async def execute(d, size, decode, stalls, fault="", seed=815, sample=False, parts=1):
+async def execute(
+    d,
+    size,
+    decode,
+    stalls,
+    fault="",
+    seed=815,
+    sample=False,
+    parts=1,
+    queue_base=QUEUE,
+):
     """Queue a job as `parts` descriptors, serve the engine's memory and check C.
 
     A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
@@ -173,9 +182,9 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False, par
     assert len(queue) == parts * DESCRIPTOR_BYTES
     if fault == "descriptor":
         queue += bytes(DESCRIPTOR_BYTES)
-    assert QUEUE + len(queue) <= OPERANDS
-    regions.append((QUEUE, queue))
-    d.queue_base.value = QUEUE
+    assert queue_base + len(queue) <= OPERANDS
+    regions.append((queue_base, queue))
+    d.queue_base.value = queue_base
     d.count.value = len(queue) // DESCRIPTOR_BYTES
     assert d.ready.value
     d.start.value = 1
