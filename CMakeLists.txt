@@ -3,7 +3,7 @@ project(vp815 NONE)
 enable_testing()
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 find_program(VERILATOR verilator)
-# The tests and simulations import the acx module from build/host.
+# The tests and simulations import the acx module from the host folder of this build.
 set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
 set(ACX_PYTHON ON)
 add_subdirectory(host)
@@ -102,7 +102,8 @@ add_custom_target(gemm ALL DEPENDS "${rtl}/gemm.sv" lane engine)
 add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
   SOURCES "${rtl}/gemm.sv" "${rtl}/engine.sv" "${rtl}/lane.sv" VERILATOR_ARGS -Wno-fatal
   TARGET_DEPENDS gemm)
-add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
+  -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
 
 set(LANE_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
