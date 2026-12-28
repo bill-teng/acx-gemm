@@ -129,7 +129,7 @@ See [simulation results](bench/results.md) and the CPU GEMM cases in [tests/test
 python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 8
 ```
 
-After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
+After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
 
 The port sweep uses independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. It measures completed descriptor groups. It does not reconstruct one shared matrix across ports. [The analytical sweep](bench/sweep.py) varies lane count, port count, reuse, depth and outstanding requests. Its optimistic bounds assume a 200 MHz clock, 16 cycles of memory latency and four BFP8 products per MLP. Only port count and pipeline depth are build parameters. Other candidates are estimates. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 

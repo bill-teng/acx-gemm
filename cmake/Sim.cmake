@@ -15,7 +15,6 @@ if(NOT SIM IN_LIST COCOTB_SIMS)
   message(FATAL_ERROR "SIM=${SIM} is not a cocotb runner. Use one of: ${COCOTB_SIMS}")
 endif()
 set_property(CACHE SIM PROPERTY STRINGS ${COCOTB_SIMS})
-file(WRITE "${CMAKE_BINARY_DIR}/sim.txt" "${SIM}\n")
 
 if(SIM STREQUAL "verilator" AND NOT VERILATOR)
   message(FATAL_ERROR "SIM=verilator needs verilator; set VERILATOR or pick another SIM")
@@ -56,7 +55,7 @@ function(_sim_json_array out)
 endfunction()
 
 # add_sim(NAME lane TOP lane MODULE check_lane RTL_DIR ${CMAKE_BINARY_DIR}/rtl
-#   SOURCES a.v b.v [VERILATOR_ARGS ...] [INCLUDE_DIRS ...] [ENV K=V ...]
+#   SOURCES a.v b.v [VERILATOR_ARGS ...] [INCLUDE_DIRS ...]
 #   [TARGET_DEPENDS producer ...] [DEPENDS file ...] [TEST test_lane]
 #   [TARGET sim_lane] [NO_TEST] [WAVES] [EXCLUDE_FROM_ALL])
 #
@@ -67,7 +66,7 @@ endfunction()
 function(add_sim)
   cmake_parse_arguments(PARSE_ARGV 0 S "NO_TEST;WAVES;EXCLUDE_FROM_ALL"
     "NAME;TOP;MODULE;RTL_DIR;TEST;TARGET"
-    "SOURCES;VERILATOR_ARGS;INCLUDE_DIRS;ENV;DEPENDS;TARGET_DEPENDS")
+    "SOURCES;VERILATOR_ARGS;INCLUDE_DIRS;DEPENDS;TARGET_DEPENDS")
   if(NOT S_TEST)
     set(S_TEST "test_${S_NAME}")
   endif()
@@ -134,19 +133,6 @@ function(add_sim)
     set(waves_json "false")
   endif()
 
-  set(env_json "{}")
-  foreach(item IN LISTS S_ENV)
-    string(FIND "${item}" "=" eq_pos)
-    if(eq_pos LESS 0)
-      message(FATAL_ERROR "ENV entry '${item}' must have KEY=VALUE form")
-    endif()
-    string(SUBSTRING "${item}" 0 ${eq_pos} env_k)
-    math(EXPR val_pos "${eq_pos} + 1")
-    string(SUBSTRING "${item}" ${val_pos} -1 env_v)
-    _sim_json_str(env_v_json "${env_v}")
-    string(JSON env_json SET "${env_json}" "${env_k}" ${env_v_json})
-  endforeach()
-
   _sim_json_str(name_json "${S_NAME}")
   _sim_json_str(sim_json "${SIM}")
   _sim_json_str(top_json "${S_TOP}")
@@ -170,7 +156,6 @@ function(add_sim)
   string(JSON manifest SET "${manifest}" "build_args" ${build_args_json})
   string(JSON manifest SET "${manifest}" "includes" ${includes_json})
   string(JSON manifest SET "${manifest}" "waves" ${waves_json})
-  string(JSON manifest SET "${manifest}" "env" ${env_json})
   file(GENERATE OUTPUT "${cfg_path}" CONTENT "${manifest}\n")
 
   # The stamp sits beside the simulator, so clearing /tmp triggers a rebuild.
@@ -195,16 +180,16 @@ function(add_sim)
 
   if(NOT S_NO_TEST)
     add_test(NAME "${S_NAME}"
-      COMMAND "${CMAKE_COMMAND}" -E env "BUILD_DIR=${CMAKE_BINARY_DIR}"
-        "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::${S_TEST}"
+      COMMAND "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::${S_TEST}"
+        --build-dir "${CMAKE_BINARY_DIR}"
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
   endif()
 endfunction()
 
 function(add_sim_test NAME TEST)
   add_custom_target("check_${NAME}"
-    COMMAND "${CMAKE_COMMAND}" -E env "BUILD_DIR=${CMAKE_BINARY_DIR}"
-      "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::${TEST}"
+    COMMAND "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::${TEST}"
+      --build-dir "${CMAKE_BINARY_DIR}"
     DEPENDS "sim_${NAME}"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM)

@@ -1,7 +1,6 @@
 """Check routing, arbitration and FP24 results across the GDDR6 NAPs and one DDR4 direct interface."""
 
 import json
-import os
 import random
 from pathlib import Path
 
@@ -10,7 +9,7 @@ import torch
 from check_gemm import assert_fp24_equal, expected, inputs, tick
 from cocotb.triggers import Timer
 
-CORES = int(os.environ["NUM_TC"])
+CORES = int(cocotb.plusargs["num_tc"])
 NAPS = 2 * CORES
 DATA_BITS = NAPS * 256
 DC_SIZE = 6
@@ -264,4 +263,4 @@ async def tc_array(d):
     d.start.value = 0
     await tick(d)
     results = [await run(d, False, 97, 815), await run(d, True, 128, 816)]
-    Path(os.environ["REPORT"]).write_text(json.dumps(results, indent=2) + "\n")
+    Path("performance.json").write_text(json.dumps(results, indent=2) + "\n")

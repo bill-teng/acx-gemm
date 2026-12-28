@@ -142,7 +142,7 @@ xls_compile(SOURCE dslx/math/lane.x OUTPUT "${clocked}/lane.sv" PIPELINE_STAGES 
 configure_gemm(OUTPUT "${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/lane.sv" "${clocked}/gemm.sv")
 add_dependencies(handoff pipeline)
-add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm RTL_DIR "${rtl}"
+add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
   SOURCES "${export_dir}/array.sv" "${clocked}/engine.sv" "${clocked}/lane.sv" "${clocked}/gemm.sv"
   VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS handoff pipeline)
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
@@ -168,8 +168,8 @@ if(VENDOR_LANE)
     EXCLUDE_FROM_ALL)
   add_dependencies(sim_vendor pipeline)
   add_custom_target(vendor_check
-    COMMAND "${CMAKE_COMMAND}" -E env "BUILD_DIR=${CMAKE_BINARY_DIR}"
-      "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::test_vendor"
+    COMMAND "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::test_vendor"
+      --build-dir "${CMAKE_BINARY_DIR}"
     DEPENDS sim_vendor
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM)
@@ -210,4 +210,4 @@ add_dependencies(tc${NUM_TC} pipeline)
 add_sim(NAME tc${NUM_TC} TOP gemm_array MODULE check_tc RTL_DIR "${tc_dir}" TEST test_tc
   SOURCES "${tc_dir}/array.sv" "${tc_dir}/engine.sv" "${clocked}/lane.sv" "${tc_dir}/gemm.sv"
   VERILATOR_ARGS --no-public-flat-rw --public-depth 1
-  ENV NUM_TC=${NUM_TC} TARGET_DEPENDS tc${NUM_TC})
+  TARGET_DEPENDS tc${NUM_TC})
