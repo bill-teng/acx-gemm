@@ -1,7 +1,12 @@
 # Launch in a fresh ACE batch process. See UG070 v10.2, page 236.
 set root [file dirname [file normalize [info script]]]
+set names {lane.sv engine.sv gemm.sv array.sv}
+# Only the tensor-core export has the two router modules, and it needs both.
+if {[file exists [file join $root fabric.sv]] || [file exists [file join $root direct.sv]]} {
+    lappend names fabric.sv direct.sv
+}
 set rtl {}
-foreach name {lane.sv engine.sv gemm.sv array.sv} {
+foreach name $names {
     set rtl_file [file join $root $name]
     if {![file isfile $rtl_file]} { error "Missing exported RTL: $rtl_file" }
     lappend rtl $rtl_file
