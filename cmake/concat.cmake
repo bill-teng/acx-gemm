@@ -1,5 +1,0 @@
-file(WRITE "${OUT}" "")
-foreach(src IN LISTS IN)
-  file(READ "${src}" content)
-  file(APPEND "${OUT}" "${content}\n")
-endforeach()
