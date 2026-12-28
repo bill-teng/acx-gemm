@@ -83,7 +83,7 @@ Build the RTL and run every simulation through a separate tox environment. The d
 tox -e sim
 ```
 
-The run first installs the non-Python tools (CMake, a C++ compiler, GNU Make, and Verilator) into a micromamba environment named `acx-gemm`. Their versions are pinned under `env.sim` in [tox.toml](tox.toml).
+The run first installs the non-Python tools (CMake, Ninja, a C++ compiler, GNU Make, and Verilator) into a micromamba environment named `acx-gemm`. Their versions are pinned under `env.sim` in [tox.toml](tox.toml).
 
 Each run reconfigures `build` from scratch, so pass CMake options on every run, for example `tox -e sim -- -DNUM_TC=8`.
 
@@ -129,11 +129,10 @@ Pad the final K block with zeros and allocate through the last aligned output be
 See [simulation results](bench/results.md) and the CPU GEMM cases in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Samples reset after that tile. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
 
 ```sh
-GLM_OP=indexer.weights_proj ROWS=8 ctest --preset sim -R '^clocked$'
-INJECT_BIT=1 ctest --preset sim -R '^smoke$'
+python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 8
 ```
 
-The first command checks every output on a chosen shape. `GLM_OP=all` requests full runs for the complete inventory and can take a very long time. The second command intentionally fails to verify mismatch detection. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
+After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
 
 The port sweep uses independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. It measures completed descriptor groups. It does not reconstruct one shared matrix across ports. [The analytical sweep](bench/sweep.py) varies lane count, port count, reuse, depth and outstanding requests. Its optimistic bounds assume a 200 MHz clock, 16 cycles of memory latency and four BFP8 products per MLP. Only port count and pipeline depth are build parameters. Other candidates are estimates. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 
