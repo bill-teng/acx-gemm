@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$(git rev-parse --show-toplevel)/scripts/codex_stop.py\"",
+            "timeout": 60,
+            "statusMessage": "Checking Python lint, formatting, and fast GEMM tests"
+          }
+        ]
+      }
+    ]
+  }
+}

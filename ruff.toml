@@ -1,0 +1,8 @@
+target-version = "py312"
+extend-exclude = ["build", "build-*"]
+
+[lint]
+extend-select = ["PLR2004", "S602", "TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"subprocess".msg = "Prefer a library API. Document any required external tool at the import."
