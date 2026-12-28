@@ -10,11 +10,11 @@ From the repository root, run all Python checks with the project environment act
 tox
 ```
 
-Tox runs Ruff lint and formatting checks, builds the [host library](#host-api) into `build/host` and runs its [GoogleTest](https://github.com/google/googletest) tests, then runs pytest when the `tests/` directory exists. It continues after failures and exits nonzero if any check fails.
+Tox runs Ruff lint and formatting checks, builds the [descriptor module](#descriptors) into `build/host`, then runs pytest when the `tests/` directory exists. It continues after failures and exits nonzero if any check fails.
 
 ### One-time setup
 
-The host library needs a C++20 compiler. Skip the first command if you already have a Python 3.12 environment in `.venv`.
+The descriptor module needs a C++20 compiler. Skip the first command if you already have a Python 3.12 environment in `.venv`.
 
 ```sh
 uv venv --python 3.12 .venv
@@ -22,7 +22,7 @@ uv pip install --python .venv/bin/python --group check
 source .venv/bin/activate
 ```
 
-The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The first run downloads GoogleTest. Later checks run offline and leave `uv.lock` unchanged.
+The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
 
 ### Agent Stop hooks
 
@@ -44,64 +44,47 @@ To run the same checks yourself, use this command from the repository root:
 
 Use `-e check` or `-e aislop` to run only one. The `aislop` environment needs Node.js 20 or newer and the [aislop](https://github.com/scanaislop/aislop) CLI on the PATH, which `npm install -g aislop@0.25.1` installs.
 
-## Host API
+## Descriptors
 
-The C++ library in [host](host) follows the native API of [XRT](https://github.com/Xilinx/XRT). A `device` is a card in a PCIe slot, a `bo` is a buffer in its memory, and a `run` is a started job. Each kernel is a separate class that starts runs. GEMM is the first. The [nanobind](https://github.com/wjakob/nanobind) module `acx` has the same names.
+A descriptor programs a kernel at runtime. The host writes descriptors to a queue in DDR4, and the engine reads them from there. This repository simulates the hardware and checks it against the CPU reference. It has no host runtime or card driver.
+
+[gemm.hpp](host/gemm.hpp) defines the GEMM descriptor as a header-only C++ struct. Its memory is exactly what the engine reads: 64 bytes, little-endian. Align the queue to 64 bytes.
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0x00 | u32 `kernel` | 1 for GEMM |
+| 0x04 | u32 `decode` | 1 reuses A across columns, 0 reuses B across rows |
+| 0x08 | u32 `m` | Rows of A and C |
+| 0x0C | u32 `n` | Columns of B and C |
+| 0x10 | u32 `k` | Columns of A and rows of B |
+| 0x14 | u32 `reserved` | 0 |
+| 0x18 | u64 `a_base` | DDR4 offset of A |
+| 0x20 | u64 `b_base` | GDDR6 address of B |
+| 0x28 | u64 `sa_base` | DDR4 offset of the A scales |
+| 0x30 | u64 `sb_base` | DDR4 offset of the B scales |
+| 0x38 | u64 `c_base` | DDR4 offset of C |
+
+[Command and memory layout](#command-and-memory-layout) describes the operands. `split` partitions a job into one descriptor per engine.
 
 ```cpp
-#include "acx.hpp"
 #include "gemm.hpp"
 
-std::vector<std::string> slots = acx::enumerate_devices();  // {"0000:03:00.0", ...}
-acx::device device(slots.at(0), connect);
-acx::gemm gemm(device);  // 32 engines
-acx::bo a(device, activations.size(), acx::memory::ddr4);
-acx::bo sa(device, activation_scales.size(), acx::memory::ddr4);
-acx::bo b(device, weights.size(), acx::memory::gddr6);
-acx::bo sb(device, weight_scales.size(), acx::memory::ddr4);
-acx::bo c(device, result.size(), acx::memory::ddr4);
-b.write(weights);  // Weights stay on the card between runs.
-sb.write(weight_scales);
-a.write(activations);
-sa.write(activation_scales);
-acx::run run = gemm(a, sa, b, sb, c, m, n, k);
-run.wait();
-c.read(result);
+const acx::gemm_descriptor job{.decode = 1, .m = 1, .n = 4096, .k = 8192,
+                               .a_base = a, .b_base = b, .sa_base = sa, .sb_base = sb, .c_base = c};
+const std::vector<acx::gemm_descriptor> parts = acx::split(job, 32);
+const auto queue = std::as_bytes(std::span(parts));  // Copy these bytes to DDR4.
 ```
 
-In Python, `write` takes any contiguous `uint8` buffer, such as a NumPy array or CPU tensor, and `read` returns `bytes`.
+The tests and simulations use the same struct through the [nanobind](https://github.com/wjakob/nanobind) module `acx`.
 
 ```python
 import acx
 
-device = acx.device(acx.enumerate_devices()[0], connect)
-gemm = acx.gemm(device)
-b = acx.bo(device, weights.nbytes, acx.memory.gddr6)
-b.write(weights)
-# Create and fill the other buffers the same way.
-gemm(a, sa, b, sb, c, m, n, k).wait()
-result = c.read()
+job = acx.gemm_descriptor(1, 4096, 8192, True, a, b, sa, sb, c)
+queue = b"".join(map(bytes, job.split(32)))
 ```
 
-Buffers hold the raw bytes described in [Command and memory layout](#command-and-memory-layout). The device allocates addresses. The GEMM kernel checks each buffer's size and memory and splits the job across engines. It selects decode for a single row and prefill otherwise. `wait` throws if the job fails.
-
-This project has no card driver, so you supply `connect`. It takes the PCIe slot and returns your driver, which is any object with these methods. In Python, it can be the driver class itself.
-
-| Method | C++ arguments | Python arguments |
-|---|---|---|
-| `write` | memory, offset, span of bytes | memory, offset, bytes |
-| `read` | memory, offset, span to fill | memory, offset, size; returns the bytes |
-| `execute` | span of commands | list of commands |
-
-`execute` returns when every command is done and throws if one fails. It runs on the job's own thread. An exception from a Python `execute` reaches `wait` as a `RuntimeError` with the original message. In C++, the driver's type is a template parameter, so these calls are static. Enumeration reads Linux sysfs and is empty on other systems.
-
-To add a kernel, use [gemm.hpp](host/gemm.hpp) and [gemm.cpp](host/gemm.cpp) as the model:
-
-1. Define its command, a function that builds one from the operands, and a class that calls `device::start`.
-2. Accept the command in your driver's `execute`.
-3. Bind the class and its command in [python.cpp](host/python.cpp), and add its source to [CMakeLists.txt](host/CMakeLists.txt).
-
-To use the library from another CMake project, add `host` with `add_subdirectory` and link the `acx` target. That build skips the Python module and the tests unless you set `ACX_PYTHON` or `ACX_TESTS`.
+To add a kernel, define its 64-byte descriptor in a new header with an unused `kernel` value, and bind it in [python.cpp](host/python.cpp). To use the headers from another CMake project, add `host` with `add_subdirectory` and link the `acx` target.
 
 ## TC32 memory topology
 
@@ -119,11 +102,11 @@ The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. 
 
 [The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC pair arbitrates its DDR4 requests onto one internal client. [The direct adapter](dslx/core/direct.x) rotates among 16 internal clients and aligns accesses to 64-byte lines. It serves a pair of adjacent halves from one line when possible. One transaction is outstanding on the shared DDR4 interface. Repeated activation and scale reads can limit throughput. There is no cross-TC broadcast cache.
 
-The [host API](#host-api) allocates DDR4 and GDDR6 offsets and splits a job across up to 32 active slots. The board shell maps the GDDR6 offsets of B to NoC addresses. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MLP arithmetic lanes (`lane`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `direct`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
+Use [`split`](#descriptors) to divide a job across up to 32 active slots. Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MLP arithmetic lanes (`lane`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `direct`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 
-The CPU suite uses PyTorch 2.15.0, NumPy, and pytest from the `test` dependency group. After `tox` has built the host library, run it separately with `.venv/bin/python -m pytest tests`.
+The CPU suite uses PyTorch 2.15.0, NumPy, and pytest from the `test` dependency group. After `tox` has built the descriptor module, run it separately with `.venv/bin/python -m pytest tests`.
 
 ### RTL simulation
 
@@ -168,7 +151,7 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
-Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [acx::split](host/gemm.cpp) partitions work across ports while preserving aligned C offsets.
+Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [acx::split](host/gemm.hpp) partitions work across ports while preserving aligned C offsets.
 
 | Base | Storage order | Stride in bytes |
 |---|---|---|
