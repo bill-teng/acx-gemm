@@ -94,7 +94,7 @@ The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. 
 | Traffic | Path | Assignment |
 |---|---|---|
 | B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
-| Descriptors | DDR4 Direct Connect | One 64-byte line per job, at queue_base |
+| Descriptors | DDR4 Direct Connect | One 64-byte line per job and TC, at queue_base |
 | A activation bytes | DDR4 Direct Connect | Shared 512-bit AXI4 port |
 | A and B E8M0 scales | DDR4 Direct Connect | Separate arrays at sa_base and sb_base |
 | C packed FP24 | DDR4 Direct Connect | Assumed output location, with byte strobes |

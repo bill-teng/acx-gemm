@@ -21,10 +21,6 @@ WRITE_STALL = 0.35
 RESPONSE_STALL = 0.15
 
 
-def pack(items, width):
-    return sum(int(x) << (i * width) for i, x in enumerate(items))
-
-
 def field(word, i, width=1):
     return (word >> (i * width)) & ((1 << width) - 1)
 
@@ -32,29 +28,19 @@ def field(word, i, width=1):
 async def run(d, decode, k, seed):
     gen = torch.Generator().manual_seed(seed)
     rng = random.Random(seed)
-    m, n = (1, 4) if decode else (3, 3)
-    # A and its scales are shared. B and its scales are sliced by column.
+    # Each core gets three rows, or four columns when there is a single row.
+    m, n = (1, 4 * CORES) if decode else (3 * CORES, 3)
     a, sa = inputs(m, k, gen)
-    b, sb = inputs(CORES * n, k, gen)
+    b, sb = inputs(n, k, gen)
     addr_a, addr_sa, addr_sb, addr_c = 0x100020, 0x200000, 0x300000, 0x400000
     addr_queue, addr_b = 0x80000, 0x100000000
-    stride = (3 * m * n + 31) // 32 * 32
-    bases = {
-        "a_base": [addr_a] * CORES,
-        "sa_base": [addr_sa] * CORES,
-        "b_base": [addr_b + i * len(b) // CORES for i in range(CORES)],
-        "sb_base": [addr_sb + i * len(sb) // CORES for i in range(CORES)],
-        "c_base": [addr_c + i * stride for i in range(CORES)],
-    }
-    queue = b"".join(
-        bytes(acx.gemm_descriptor(m, n, k, decode, **dict(zip(bases, core))))
-        for core in zip(*bases.values())
+    queue = bytes(
+        acx.gemm_descriptor(m, n, k, decode, addr_a, addr_b, addr_sa, addr_sb, addr_c)
     )
-    d.queue_base.value = pack([addr_queue + i * DC_BYTES for i in range(CORES)], 64)
-    d.count.value = pack([1] * CORES, 32)
-    mask = (1 << CORES) - 1
-    d.start.value = mask
-    assert int(d.ready.value) == mask
+    d.queue_base.value = addr_queue
+    d.count.value = 1
+    d.start.value = 1
+    assert d.ready.value
     await tick(d)
     d.start.value = 0
     pending = {}
@@ -63,7 +49,7 @@ async def run(d, decode, k, seed):
     response = False
     touched = [0] * NAPS
     counts = {"queue": 0, "a": 0, "sa": 0, "sb": 0, "b": 0}
-    done = early = parallel = 0
+    early = parallel = 0
     memory = {}
     ddr = [
         ("queue", addr_queue, queue),
@@ -97,9 +83,7 @@ async def run(d, decode, k, seed):
             return int(getattr(d, name).value)
 
         assert not get("error")
-        assert not (done & get("done"))
-        done |= get("done")
-        if done == mask:
+        if get("done"):
             assert not pending and not response and aw is None and wd is None
             await tick(d)
             break
@@ -121,13 +105,10 @@ async def run(d, decode, k, seed):
                 assert i not in pending
                 address = field(aa, i, 64)
                 t = i // 2
-                assert (
-                    address % 32 == 0
-                    and bases["b_base"][t]
-                    <= address
-                    < bases["b_base"][t] + len(b) // CORES
-                )
                 offset = address - addr_b
+                assert address % 32 == 0 and 0 <= offset < len(b)
+                if decode:
+                    assert offset // (len(b) // n) % CORES == t
                 touched[i] += 1
                 counts["b"] += 1
                 if i % 2 == 0 and field(requests, i + 1):
@@ -169,34 +150,28 @@ async def run(d, decode, k, seed):
                 if field(enable, off):
                     assert (
                         aw + off not in memory
-                        and addr_c <= aw + off < addr_c + stride * CORES
+                        and addr_c <= aw + off < addr_c + 3 * m * n
                     )
                     memory[aw + off] = field(word, off, 8)
             response = True
             aw = wd = None
         await tick(d)
     else:
-        raise AssertionError(f"stuck TCs {mask ^ done:#x}")
+        raise AssertionError("the array never finished")
     assert all(touched) and all(counts.values()) and parallel and early
     assert counts["queue"] == CORES
-    assert len(memory) == CORES * m * n * 3
-    for t in range(CORES):
-        bt = b[t * len(b) // CORES : (t + 1) * len(b) // CORES]
-        st = sb[t * len(sb) // CORES : (t + 1) * len(sb) // CORES]
-        got_words = [
-            int.from_bytes(
-                bytes(memory[bases["c_base"][t] + 3 * j + h] for h in range(3)),
-                "little",
-            )
-            for j in range(m * n)
-        ]
-        assert_fp24_equal(got_words, expected(a, bt, sa, st, m, n, k))
+    assert len(memory) == 3 * m * n
+    got_words = [
+        int.from_bytes(bytes(memory[addr_c + 3 * j + h] for h in range(3)), "little")
+        for j in range(m * n)
+    ]
+    assert_fp24_equal(got_words, expected(a, b, sa, sb, m, n, k))
     return {
         "decode": decode,
         "seed": seed,
         "num_tc": CORES,
-        "tc_shape": [m, n, k],
-        "outputs": CORES * m * n,
+        "shape": [m, n, k],
+        "outputs": m * n,
         "cycles": cycle + 1,
         "read_beats": counts,
         "requests_by_nap": touched,
@@ -224,9 +199,7 @@ async def tc_array(d):
     ]:
         getattr(d, pin).value = 0
     assert (
-        len(d.start) == CORES
-        and len(d.arvalid) == NAPS
-        and len(d.dc_rdata) == DC_BYTES * 8
+        len(d.start) == 1 and len(d.arvalid) == NAPS and len(d.dc_rdata) == DC_BYTES * 8
     )
     for pin in [
         "arready",
@@ -251,16 +224,15 @@ async def tc_array(d):
     await tick(d)
     d.rst.value = 0
     await tick(d)
-    # Each core rejects its own empty queue, or its own address beyond DDR4, which
-    # must never wrap into another tensor. The other cores get valid inputs.
-    for i in range(CORES):
-        for queue_base, count in ((1 << 40, 1), (0, 0)):
-            d.start.value = 1 << i
-            d.queue_base.value = queue_base << (i * 64)
-            d.count.value = pack([count if j == i else 1 for j in range(CORES)], 32)
-            await tick(d)
-            assert int(d.error.value) == 1 << i and not int(d.dc_arvalid.value)
-            d.start.value = 0
-            await tick(d)
+    # An empty queue is an error. So is an address beyond DDR4, which must never wrap
+    # into another tensor.
+    for queue_base, count in ((1 << 40, 1), (0, 0)):
+        d.start.value = 1
+        d.queue_base.value = queue_base
+        d.count.value = count
+        await tick(d)
+        assert d.done.value and d.error.value and not d.dc_arvalid.value
+        d.start.value = 0
+        await tick(d)
     results = [await run(d, False, 97, 815), await run(d, True, 128, 816)]
     Path(os.environ["REPORT"]).write_text(json.dumps(results, indent=2) + "\n")
