@@ -26,13 +26,7 @@ The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and 
 
 ### Agent Stop hooks
 
-Install [aislop](https://github.com/scanaislop/aislop) once with Node.js 20 or newer. Make sure `aislop` is on the PATH used by your agent.
-
-```sh
-npm install -g aislop@0.25.1
-```
-
-Codex, Claude Code, and Antigravity (`agy`) run both tox environments below when the agent finishes a turn. If a check fails, the agent gets the tox output and is asked for another correction pass. `agy` ignores hooks that exit nonzero, so its hook wraps the output in JSON with [jq](https://jqlang.org), which must be on the PATH. The `agy` hook skips canceled turns and turns started in plan mode.
+Codex, Claude Code, and Antigravity (`agy`) run the `check` and `aislop` tox environments when the agent finishes a turn. If a check fails, the agent gets the tox output and is asked for another correction pass. `agy` ignores hooks that exit nonzero, so its hook wraps the output in JSON with [jq](https://jqlang.org), which must be on the PATH. The `agy` hook skips canceled turns and turns started in plan mode.
 
 | Agent | Configuration |
 |---|---|
@@ -42,10 +36,13 @@ Codex, Claude Code, and Antigravity (`agy`) run both tox environments below when
 
 In Codex, review both Stop commands in `/hooks` before trusting them.
 
-- `tox` runs only the Python checks.
-- `tox -e aislop` runs the installed CLI on files changed since `HEAD` with telemetry disabled. The check fails on a score below [85](.aislop/config.yml) or any error-severity finding.
+To run the same checks yourself, use this command from the repository root:
 
-To run both checks from the repository root without activating the environment, use `.venv/bin/tox -e check,aislop`.
+```sh
+.venv/bin/tox -e check,aislop
+```
+
+Use `-e check` or `-e aislop` to run only one. The `aislop` environment needs Node.js 20 or newer and the [aislop](https://github.com/scanaislop/aislop) CLI on the PATH, which `npm install -g aislop@0.25.1` installs.
 
 ## TC32 memory topology
 
