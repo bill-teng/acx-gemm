@@ -3,13 +3,12 @@
 import json
 from pathlib import Path
 
+import acx
 import cocotb
 import cocotb.clock
 import cocotb.triggers
 import torch
 from check_gemm import Port, execute, reset, shapes
-
-from model.dispatch import Command
 
 
 @cocotb.test()
@@ -39,9 +38,7 @@ async def ports(d):
         for count in (1, 2, 4, 8, 16):
             if count > len(d.start):
                 break
-            parts = list(
-                Command(*size, decode, 0, 2**32, 2**40, 2**44, 2**48).split(count)
-            )
+            parts = acx.gemm.command(*size).split(count)
             if len(parts) != count:
                 continue
             for stalls in (False, True):
