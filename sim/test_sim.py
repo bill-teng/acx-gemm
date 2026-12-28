@@ -13,6 +13,8 @@ import pytest
 from cocotb_tools.runner import get_runner
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LANE_STAGES = "4"
+DEFAULT_NUM_TC = "32"
 
 
 def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
@@ -23,7 +25,6 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
     results.unlink(missing_ok=True)
     # Verilator calls every trace dump.vcd, so name each one after its simulation.
     trace = ["--trace-file", f"{name}.vcd"] if target["sim"] == "verilator" else []
-    # Simulations write their reports to test_dir, the working directory.
     get_runner(target["sim"]).test(
         test_module=target["module"],
         hdl_toplevel=target["top"],
@@ -41,6 +42,12 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
     )
 
 
+def cycle_limits(build: Path) -> list[str]:
+    """Turn on the cycle limits, which were measured with the default lane depth."""
+    stages = (build / "clocked" / "lane.stages").read_text().strip()
+    return ["+cycle_limits"] if stages == DEFAULT_LANE_STAGES else []
+
+
 def test_smoke(build):
     run(build, "smoke")
 
@@ -54,16 +61,17 @@ def test_gemm(build, operator):
 
 
 def test_gemm_array(build):
-    run(build, "gemm_array")
+    run(build, "gemm_array", plusargs=cycle_limits(build))
 
 
 def test_clocked(build, operator):
-    run(build, "clocked", plusargs=operator)
+    run(build, "clocked", plusargs=[*operator, *cycle_limits(build)])
 
 
 def test_tc(build):
     num_tc = (build / "num_tc.txt").read_text().strip()
-    run(build, f"tc{num_tc}", plusargs=[f"+num_tc={num_tc}"])
+    limits = cycle_limits(build) if num_tc == DEFAULT_NUM_TC else []
+    run(build, f"tc{num_tc}", plusargs=[f"+num_tc={num_tc}", *limits])
 
 
 def test_vendor(build, operator):

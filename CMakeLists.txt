@@ -174,9 +174,6 @@ if(VENDOR_LANE)
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM)
 endif()
-add_custom_target(report
-  COMMAND "${CMAKE_COMMAND}" -E env PYTHONUTF8=1 "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/bench/report.py" "${CMAKE_BINARY_DIR}"
-  VERBATIM)
 
 # Each TC has two weight NAPs. One DDR4 Direct Connect master serves all TCs.
 set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")

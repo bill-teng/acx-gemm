@@ -1,12 +1,10 @@
 """Check routing, arbitration and FP24 results across the GDDR6 NAPs and one DDR4 direct interface."""
 
-import json
 import random
-from pathlib import Path
 
 import cocotb
 import torch
-from check_gemm import assert_fp24_equal, expected, inputs, tick
+from check_gemm import assert_fp24_equal, check_cycles, expected, inputs, tick
 from cocotb.triggers import Timer
 
 CORES = int(cocotb.plusargs["num_tc"])
@@ -17,6 +15,13 @@ DC_BYTES = 1 << DC_SIZE
 READ_STALL = 0.2
 WRITE_STALL = 0.35
 RESPONSE_STALL = 0.15
+# Beats each core reads per request, by decode mode. DDR4 serves a, sa and sb.
+CORE_BEATS = {
+    False: {"a": 36, "sa": 9, "sb": 3, "b": 24},
+    True: {"a": 8, "sa": 1, "sb": 4, "b": 16},
+}
+# Limits for 32 cores. Memory always stalls at random here, so they leave about 10%.
+CYCLE_LIMITS = {False: 11200, True: 3000}
 
 
 def pack(items, width):
@@ -170,7 +175,9 @@ async def run(d, decode, k, seed):
         await tick(d)
     else:
         raise AssertionError(f"stuck TCs {mask ^ done:#x}")
-    assert all(touched) and all(counts.values()) and parallel and early
+    assert all(touched) and parallel and early
+    beats = {name: CORES * count for name, count in CORE_BEATS[decode].items()}
+    assert counts == beats, f"read beats {counts}, expected {beats}"
     assert len(memory) == CORES * m * n * 3
     for t in range(CORES):
         bt = b[t * len(b) // CORES : (t + 1) * len(b) // CORES]
@@ -183,18 +190,8 @@ async def run(d, decode, k, seed):
             for j in range(m * n)
         ]
         assert_fp24_equal(got_words, expected(a, bt, sa, st, m, n, k))
-    return {
-        "decode": decode,
-        "seed": seed,
-        "num_tc": CORES,
-        "tc_shape": [m, n, k],
-        "outputs": CORES * m * n,
-        "cycles": cycle + 1,
-        "read_beats": counts,
-        "requests_by_nap": touched,
-        "simultaneous_weight_requests": parallel,
-        "second_reader_early_cycles": early,
-    }
+    cocotb.log.info("decode=%s: %d cycles, read beats %s", decode, cycle + 1, counts)
+    check_cycles(cycle + 1, CYCLE_LIMITS[decode], stalls=False)
 
 
 @cocotb.test()
@@ -262,5 +259,5 @@ async def tc_array(d):
     assert int(d.error.value) == 1 and not int(d.dc_arvalid.value)
     d.start.value = 0
     await tick(d)
-    results = [await run(d, False, 97, 815), await run(d, True, 128, 816)]
-    Path("performance.json").write_text(json.dumps(results, indent=2) + "\n")
+    await run(d, False, 97, 815)
+    await run(d, True, 128, 816)

@@ -84,13 +84,12 @@ The run first installs the non-Python tools (CMake, Ninja, a C++ compiler, GNU M
 
 Each run reconfigures `build` from scratch, so pass CMake options on every run, for example `tox -e sim -- -DNUM_TC=8`.
 
-To run CMake, CTest, or the reports directly, activate both environments. Activate `.venv` last so that `python` resolves to it.
+To run CMake or CTest directly, activate both environments. Activate `.venv` last so that `python` resolves to it.
 
 ```sh
 micromamba activate acx-gemm
 source .venv/bin/activate
-python bench/report.py build
-python -m bench.sweep > build/bounds.csv
+ctest --test-dir build --output-on-failure
 ```
 
 [pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. The project does not require a Bazel source build.
@@ -123,15 +122,17 @@ Pad the final K block with zeros and allocate through the last aligned output be
 
 ## Verification and coverage
 
-See [simulation results](bench/results.md) and the CPU GEMM cases in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Samples reset after that tile. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
+The CPU GEMM cases are in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Each case starts from reset, and a separate test runs requests back to back without one. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
 
 ```sh
 python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 8
 ```
 
-After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
+After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The port sweep uses independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. It measures completed descriptor groups. It does not reconstruct one shared matrix across ports. [The analytical sweep](bench/sweep.py) varies lane count, port count, reuse, depth and outstanding requests. Its optimistic bounds assume a 200 MHz clock, 16 cycles of memory latency and four BFP8 products per MLP. Only port count and pipeline depth are build parameters. Other candidates are estimates. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
+The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `LANE_STAGES`, and are off for other settings and for vendor lanes. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+
+The port scaling cases use independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. They do not reconstruct one shared matrix across ports. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 
 ## Vendor validation
 

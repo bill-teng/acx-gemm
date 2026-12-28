@@ -1,8 +1,6 @@
 """AXI4 byte-level scoreboard. One clock step samples both sides before rising."""
 
-import json
 import random
-from pathlib import Path
 
 import cocotb
 import cocotb.triggers
@@ -15,6 +13,9 @@ AXI_SIZE = 5
 BEAT_BYTES = 1 << AXI_SIZE
 BURST_BOUNDARY = 4096
 STALL_PROBABILITY = 0.35
+STALL_SLOWDOWN = 1.4
+FP24_BYTES = 3
+TILE = 2
 
 
 def shapes(m: int) -> dict[str, tuple[int, int, int]]:
@@ -73,6 +74,36 @@ def shapes(m: int) -> dict[str, tuple[int, int, int]]:
         "visual.scores": (1024, 1024, 64),
         "visual.values": (1024, 64, 1024),
     }
+
+
+def traffic(rows: int, cols: int, n: int, k: int, decode: bool) -> tuple[int, int]:
+    """Bytes on the read and write buses when a request computes rows x cols outputs.
+
+    Decode shares each row of A across a tile of columns. Prefill shares each
+    column of B across a tile of rows.
+    """
+    blocks = -(-k // 32)
+    scale_beats = -(-blocks // 32)
+    vectors, others = (rows, cols) if decode else (cols, rows)
+    tiles = vectors * -(-others // TILE)
+    # A shared vector keeps its scales between tiles only if they fit in one beat.
+    shared_scales = scale_beats * (vectors if scale_beats == 1 else tiles)
+    reads = rows * cols * (blocks + scale_beats) + tiles * blocks + shared_scales
+    # An output that crosses a beat boundary needs a second write.
+    writes = sum(
+        1 + (FP24_BYTES * (row * n + col) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
+        for row in range(rows)
+        for col in range(cols)
+    )
+    return reads * BEAT_BYTES, writes * BEAT_BYTES
+
+
+def check_cycles(cycles: int, limit: int | None, stalls: bool) -> None:
+    """Apply a limit, which holds only for the default build (see test_sim.py)."""
+    if limit is None or "cycle_limits" not in cocotb.plusargs:
+        return
+    allowed = limit * STALL_SLOWDOWN if stalls else limit
+    assert cycles <= allowed, f"took {cycles} cycles, limit {allowed:.0f}"
 
 
 def inputs(rows, k, generator):
@@ -270,7 +301,11 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         for idx in range(rows * cols)
     ]
     assert_fp24_equal(got_words, expected(a, b, sa, sb, rows, cols, k))
-    return {
+    got_traffic, want_traffic = (rd_bytes, wr_bytes), traffic(rows, cols, n, k, decode)
+    assert got_traffic == want_traffic, (
+        f"read and write bytes {got_traffic}, expected {want_traffic}"
+    )
+    result = {
         "shape": size,
         "decode": decode,
         "stalls": stalls,
@@ -282,6 +317,8 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         "outputs": rows * cols,
         "sampled": sample,
     }
+    cocotb.log.info("%s", result)
+    return result
 
 
 class Port:
@@ -317,6 +354,7 @@ class Port:
 
 
 async def reset(d):
+    torch.set_num_threads(1)
     for pin in [
         "start",
         "arready",
@@ -353,23 +391,42 @@ async def reset(d):
     await tick(d)
 
 
-@cocotb.test()
-async def regression(d):
-    torch.set_num_threads(1)
+def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
+    """Shape, decode mode and cycle limit without stalls for each full request."""
+    selected = cocotb.plusargs.get("op")
+    if not selected:
+        return {
+            "tail": ((3, 11, 97), False, 1050),
+            "scale_boundary": ((1, 3, 1057), True, 645),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, 7969),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, 3859),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 25045),
+        }
+    rows = int(cocotb.plusargs["rows"])
+    cases = {
+        op: (size, rows == 1, None)
+        for op, size in shapes(rows).items()
+        if selected in ("all", op)
+    }
+    if not cases:
+        raise ValueError(f"Unknown operator {selected}")
+    return cases
+
+
+def named(values):
+    """Show each value in the test name. By default cocotb shows only its index."""
+    return [cocotb.Param(value, name=value) for value in values]
+
+
+FULL_CASES = full_cases()
+OP_SELECTED = "op" in cocotb.plusargs
+
+
+@cocotb.test(skip=OP_SELECTED)
+async def sequence_without_reset(d):
+    """Rejected and failed requests leave nothing behind for the ones that follow."""
     await reset(d)
-    # Reject invalid descriptors without issuing bus traffic.
-    for pin in (
-        "m",
-        "n",
-        "k",
-        "a_base",
-        "b_base",
-        "sa_base",
-        "sb_base",
-        "c_base",
-        "decode",
-    ):
-        getattr(d, pin).value = 0
+    # The descriptor pins are still zero, so this must not reach the bus.
     d.start.value = 1
     await tick(d)
     assert (
@@ -379,32 +436,23 @@ async def regression(d):
     await tick(d)
     for fault in ("read", "write"):
         await execute(d, (1, 1, 32), True, True, fault)
-    cases = [
-        ("tail", (3, 11, 97), False),
-        ("scale_boundary", (1, 3, 1057), True),
-        ("linear.state_read", shapes(2)["linear.state_read"], False),
-        ("linear.state_read", shapes(1)["linear.state_read"], True),
-        ("indexer.weights_proj", shapes(1)["indexer.weights_proj"], True),
-    ]
-    selected = cocotb.plusargs.get("op")
-    if selected:
-        m = int(cocotb.plusargs["rows"])
-        inventory = shapes(m)
-        cases = [
-            (key, size, m == 1)
-            for key, size in inventory.items()
-            if selected in ("all", key)
-        ]
-        assert cases, f"Unknown operator {selected}"
-    report = []
-    for op, size, decode in cases:
+    for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
+        size, decode, _ = FULL_CASES[case]
         for stalls in (False, True):
-            result = await execute(d, size, decode, stalls)
-            report.append(dict(operator=op, **result))
-            d._log.info("%s", report[-1])
-    if not selected:
-        for decode in (True, False):
-            for op, size in shapes(1 if decode else 8).items():
-                result = await execute(d, size, decode, False, sample=True)
-                report.append(dict(operator=op, **result))
-    Path("performance.json").write_text(json.dumps(report, indent=2) + "\n")
+            await execute(d, size, decode, stalls, seed=seed)
+
+
+@cocotb.test()
+@cocotb.parametrize(case=named(FULL_CASES), stalls=[False, True])
+async def full_matrix(d, case, stalls):
+    size, decode, limit = FULL_CASES[case]
+    await reset(d)
+    result = await execute(d, size, decode, stalls)
+    check_cycles(result["cycles"], limit, stalls)
+
+
+@cocotb.test(skip=OP_SELECTED)
+@cocotb.parametrize(decode=[True, False], op=named(shapes(1)))
+async def first_tile(d, decode, op):
+    await reset(d)
+    await execute(d, shapes(1 if decode else 8)[op], decode, False, sample=True)
