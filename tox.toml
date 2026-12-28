@@ -1,13 +1,19 @@
 env_list = ["check"]
 
-# Python lint, formatting, and tests. The agent Stop hooks also run this.
+# Python lint and formatting, then the descriptor module build and tests. The agent Stop hooks also run this.
 [env.check]
 package = "skip"
-allowlist_externals = ["{tox_root}/.venv/bin/ruff", "sh"]
+allowlist_externals = ["{tox_root}/.venv/bin/*", "sh"]
 ignore_errors = true
 commands = [
     ["{tox_root}/.venv/bin/ruff", "check", "--no-cache", "--no-fix", "."],
     ["{tox_root}/.venv/bin/ruff", "format", "--no-cache", "--check", "."],
+    [
+        "{tox_root}/.venv/bin/cmake", "-G", "Ninja", "-S", "host", "-B", "build/host",
+        "-DCMAKE_MAKE_PROGRAM={tox_root}/.venv/bin/ninja",
+        "-DPython_EXECUTABLE={tox_root}/.venv/bin/python",
+    ],
+    ["{tox_root}/.venv/bin/cmake", "--build", "build/host"],
     ["sh", "-c", "test ! -d tests || exec .venv/bin/python -B -m pytest tests"],
 ]
 

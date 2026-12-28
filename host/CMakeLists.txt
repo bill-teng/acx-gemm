@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.25)
+project(acx CXX)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_library(acx INTERFACE)
+target_compile_features(acx INTERFACE cxx_std_20)
+target_include_directories(acx INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+
+option(ACX_PYTHON "Build the acx Python module" ${PROJECT_IS_TOP_LEVEL})
+if(ACX_PYTHON)
+  find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT COMMAND_ERROR_IS_FATAL ANY)
+  find_package(nanobind CONFIG REQUIRED)
+  nanobind_add_module(acx_python python.cpp)
+  target_compile_options(acx_python PRIVATE -Wall -Wextra)
+  target_link_libraries(acx_python PRIVATE acx)
+  set_target_properties(acx_python PROPERTIES OUTPUT_NAME acx)
+endif()
