@@ -14,7 +14,6 @@
 
 #include "acx.hpp"
 #include "gemm.hpp"
-#include "software.hpp"
 
 namespace {
 
@@ -22,18 +21,30 @@ using enum acx::memory;
 using bytes = std::vector<uint8_t>;
 using commands = std::span<const acx::gemm_command>;
 
-// A device that ignores transfers and hands every GEMM dispatch to a callback.
+// Ignores transfers and hands every GEMM dispatch to a callback.
+template <class Dispatch>
+struct fake_driver {
+  Dispatch execute;
+  void write(auto...) {}
+  void read(auto...) const {}
+};
+
 auto fake_device(auto dispatch) {
-  return acx::device(acx::board{[](auto...) {}, [](auto...) {}, dispatch});
+  return acx::device("0000:03:00.0", [&](const std::string&) { return fake_driver{dispatch}; });
+}
+
+// A device whose jobs do nothing.
+auto idle_device() {
+  return fake_device([](commands) {});
 }
 
 // A single-row job with N = 256 and K = 32.
-template <class Board>
+template <class Driver>
 struct small_job {
   static constexpr uint32_t M = 1, N = 256, K = 32;
-  acx::bo<Board> a, sa, b, sb, c;
+  acx::bo<Driver> a, sa, b, sb, c;
 
-  explicit small_job(const acx::device<Board>& device)
+  explicit small_job(const acx::device<Driver>& device)
       : a(device, K, ddr4),
         sa(device, 32, ddr4),
         b(device, N * K, gddr6),
@@ -45,19 +56,8 @@ struct small_job {
     sb.write(bytes(sb.size(), 127));
   }
 
-  acx::run start(const acx::gemm<Board>& gemm) const { return gemm(a, sa, b, sb, c, M, N, K); }
+  acx::run start(const acx::gemm<Driver>& gemm) const { return gemm(a, sa, b, sb, c, M, N, K); }
 };
-
-TEST(Gemm, ComputesOnTheSoftwareModel) {
-  const acx::device device(acx::software_board());
-  const small_job job(device);
-  job.start(acx::gemm(device)).wait();
-  bytes got(job.c.size());
-  job.c.read(got);
-  bytes want;
-  for (uint32_t i = 0; i < job.N; ++i) want.insert(want.end(), {0x00, 0x00, 0x42});  // 32.0
-  EXPECT_EQ(got, want);
-}
 
 TEST(Gemm, SendsOneCommandToEachEngine) {
   std::vector<acx::gemm_command> seen;
@@ -85,7 +85,7 @@ TEST(Run, WaitRethrowsAnEngineFailure) {
 }
 
 TEST(Run, FreesItsBuffersWhenTheJobFinishes) {
-  const auto device = fake_device([](commands) {});
+  const auto device = idle_device();
   const acx::run run = small_job(device).start(acx::gemm(device));
   run.wait();
   EXPECT_NO_THROW(acx::bo(device, size_t{16} << 30, ddr4));  // All of DDR4
@@ -118,11 +118,11 @@ TEST(Device, EnumeratesOnlyTheFpgaOfEachCard) {
   EXPECT_TRUE(acx::enumerate_devices(sysfs / "missing").empty());
 }
 
-TEST(Device, OpensTheBoardInASlot) {
+TEST(Device, OpensTheDriverInASlot) {
   std::string opened;
   const acx::device device("0000:03:00.0", [&](const std::string& slot) {
     opened = slot;
-    return acx::software_board();
+    return fake_driver{[](commands) {}};
   });
   EXPECT_EQ(opened, "0000:03:00.0");
   EXPECT_EQ(acx::bo(device, 64, ddr4).size(), 64);
@@ -149,15 +149,15 @@ TEST(Device, RunsConcurrentJobsOneAtATime) {
 }
 
 TEST(Device, RejectsBuffersFromAnotherDevice) {
-  const acx::device device(acx::software_board());
+  const auto device = idle_device();
   const small_job job(device);
-  const auto other = acx::gemm(acx::device(acx::software_board()));
+  const auto other = acx::gemm(idle_device());
   EXPECT_THROW(std::ignore = job.start(other), std::invalid_argument);
 }
 
 TEST(Bo, AssignmentFreesTheOldBufferAfterItsDevice) {
-  acx::bo buffer(acx::device(acx::software_board()), 64, ddr4);
-  buffer = acx::bo(acx::device(acx::software_board()), 32, gddr6);
+  acx::bo buffer(idle_device(), 64, ddr4);
+  buffer = acx::bo(idle_device(), 32, gddr6);
   EXPECT_EQ(buffer.size(), 32);
 }
 

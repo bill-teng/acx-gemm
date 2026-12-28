@@ -1,4 +1,6 @@
 import math
+import threading
+from types import SimpleNamespace
 
 import acx
 import pytest
@@ -7,10 +9,54 @@ import torch
 from reference import gemm, quantize
 
 DDR4, GDDR6 = acx.memory.ddr4, acx.memory.gddr6
+SLOT = "0000:03:00.0"
 
 
-def software_device():
-    return acx.device(acx.software_board())
+class ReferenceDriver:
+    """A card whose engines compute with the PyTorch reference."""
+
+    def __init__(self, slot):
+        self.slot = slot
+        self.stores = {DDR4: bytearray(2**22), GDDR6: bytearray(2**22)}
+
+    def write(self, memory, offset, data):
+        self.stores[memory][offset : offset + len(data)] = data
+
+    def read(self, memory, offset, size):
+        return bytes(self.stores[memory][offset : offset + size])
+
+    def rows(self, memory, offset, count, stride):
+        data = torch.tensor(list(self.read(memory, offset, count * stride)))
+        return data.to(torch.uint8).reshape(count, stride)
+
+    def execute(self, commands):
+        for job in commands:
+            blocks = math.ceil(job.k / 32)
+            data, scales = 32 * blocks, 32 * math.ceil(blocks / 32)
+            words = gemm(
+                self.rows(DDR4, job.a_base, job.m, data),
+                self.rows(DDR4, job.sa_base, job.m, scales)[:, :blocks],
+                self.rows(GDDR6, job.b_base, job.n, data),
+                self.rows(DDR4, job.sb_base, job.n, scales)[:, :blocks],
+            )
+            self.write(DDR4, job.c_base, pack(words))
+
+
+def reference_device():
+    return acx.device(SLOT, ReferenceDriver)
+
+
+def fake_device(execute):
+    """A device that reads one byte and hands jobs to a function."""
+    driver = SimpleNamespace(read=lambda *_: b"0", execute=execute)
+    return acx.device(SLOT, lambda _: driver)
+
+
+def start_small_job(device):
+    """Start a job with M = N = 1 and K = 32."""
+    sizes = [(32, DDR4), (32, DDR4), (32, GDDR6), (32, DDR4), (3, DDR4)]
+    buffers = [acx.bo(device, size, memory) for size, memory in sizes]
+    return acx.gemm(device)(*buffers, 1, 1, 32)
 
 
 def load(device, data, memory):
@@ -63,7 +109,7 @@ def pack(words):
 )
 def test_gemm_matches_reference(engines, m, n, k, scales):
     operands, want = random_operands(m, n, k, scales)
-    device = software_device()
+    device = reference_device()
     c = acx.bo(device, 3 * m * n, DDR4)
     acx.gemm(device, engines)(*load_operands(device, *operands), c, m, n, k).wait()
     assert c.read() == want
@@ -72,7 +118,7 @@ def test_gemm_matches_reference(engines, m, n, k, scales):
 def test_quantized_weights_stay_loaded_between_runs():
     m, n, k = 2, 40, 100
     rng = torch.Generator().manual_seed(815)
-    device = software_device()
+    device = reference_device()
 
     def quantized(rows):
         data, scales = quantize(torch.randn(rows, k, generator=rng))
@@ -92,7 +138,7 @@ def test_quantized_weights_stay_loaded_between_runs():
 
 def test_run_outlives_the_other_handles():
     operands, want = random_operands(1, 512, 640, (120, 134))
-    device = software_device()
+    device = reference_device()
     c = acx.bo(device, len(want), DDR4)
     run = acx.gemm(device)(*load_operands(device, *operands), c, 1, 512, 640)
     del device
@@ -127,7 +173,7 @@ def test_split_uses_every_engine():
 
 
 def test_memory_is_bounded_and_reused():
-    device = software_device()
+    device = reference_device()
     whole = acx.bo(device, 16 * 2**30, DDR4)
     with pytest.raises(RuntimeError, match="out of DDR4"):
         acx.bo(device, 1, DDR4)
@@ -147,7 +193,7 @@ def test_memory_is_bounded_and_reused():
 def test_gemm_rejects_mismatched_buffers():
     m, n, k = 2, 2, 32
     operands, _ = random_operands(m, n, k, (120, 134))
-    device = software_device()
+    device = reference_device()
     multiply = acx.gemm(device)
     a, sa, b, sb = load_operands(device, *operands)
     c = acx.bo(device, 3 * m * n, DDR4)
@@ -158,7 +204,7 @@ def test_gemm_rejects_mismatched_buffers():
         ((b, sa, a, sb, c, m, n, k), "a is in the wrong memory"),
         ((a, sa, a, sb, c, m, n, k), "b is in the wrong memory"),
         (
-            (a, sa, b, sb, acx.bo(software_device(), 12, DDR4), m, n, k),
+            (a, sa, b, sb, acx.bo(reference_device(), 12, DDR4), m, n, k),
             "another device",
         ),
     ]:
@@ -173,7 +219,7 @@ def test_gemm_rejects_mismatched_buffers():
 
 
 def test_rejects_invalid_arguments():
-    device = software_device()
+    device = reference_device()
     for engines in (0, 33):
         with pytest.raises(ValueError, match="engines"):
             acx.gemm(device, engines)
@@ -192,6 +238,54 @@ def test_rejects_invalid_arguments():
     for dtype in (torch.int8, torch.float32):
         with pytest.raises(TypeError):
             buffer.write(torch.zeros(32, dtype=dtype))
+
+
+def test_wait_raises_the_driver_error_each_time():
+    def execute(_):
+        raise OSError("engine 3")
+
+    run = start_small_job(fake_device(execute))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="OSError: engine 3"):
+            run.wait()
+
+
+def test_dropping_a_run_waits_without_blocking_python():
+    started, done = threading.Event(), threading.Event()
+
+    def execute(_):
+        started.set()
+        done.wait(0.05)
+        done.set()
+
+    run = start_small_job(fake_device(execute))
+    assert started.wait(10)
+    del run
+    assert done.is_set()
+
+
+def test_read_rejects_a_wrong_size():
+    buffer = acx.bo(fake_device(lambda _: None), 2, DDR4)
+    with pytest.raises(RuntimeError, match="wrong size"):
+        buffer.read()
+
+
+def test_device_connects_to_its_slot():
+    opened = []
+
+    def connect(slot):
+        opened.append(ReferenceDriver(slot))
+        return opened[0]
+
+    acx.bo(acx.device(SLOT, connect), 2, GDDR6).write(b"ab")
+    assert opened[0].slot == SLOT
+    assert opened[0].read(GDDR6, 0, 2) == b"ab"
+
+    def fail(slot):
+        raise OSError(f"no card in {slot}")
+
+    with pytest.raises(OSError, match=SLOT):
+        acx.device(SLOT, fail)
 
 
 def test_enumerate_devices_lists_slots():
