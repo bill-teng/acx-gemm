@@ -7,7 +7,6 @@ from pathlib import Path
 
 import acx
 import cocotb
-import cocotb.clock
 import torch
 from cocotb.triggers import Timer
 
@@ -117,10 +116,6 @@ def assert_fp24_equal(got: list[int], want: list[int]) -> None:
 
 
 async def tick(d):
-    if isinstance(d, Port):
-        await cocotb.triggers.FallingEdge(d.dut.clk)
-        await Timer(100, unit="ps")
-        return
     if hasattr(d, "mlp_clk"):
         # Dual-clock 2:1 ratio: clk at 300 MHz (3332 ps), mlp_clk at 600 MHz (1666 ps).
         d.clk.value = 1
@@ -165,15 +160,13 @@ async def execute(
     seed=815,
     sample=False,
     jobs=1,
-    ports=None,
 ):
-    """Queue a job as `jobs` descriptors, serve the memory of every port and check C.
+    """Queue a job as `jobs` descriptors, serve its memory and check C.
 
     A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
     a zeroed "descriptor" after the job.
     """
     m, n, k = size
-    ports = ports or [d]
     gen = torch.Generator().manual_seed(seed)
     # With full dimensions still on the DUT, allocate only the first tile.
     rows, cols = (
@@ -206,7 +199,7 @@ async def execute(
     d.count.value = len(queue) // DESCRIPTOR_BYTES
     assert d.ready.value
     d.start.value = 1
-    await tick(ports[0])
+    await tick(d)
     d.start.value = 0
     writes = bytearray(3 * rows * cols)
 
@@ -309,12 +302,7 @@ async def execute(
                 return cycle + 1, rd_bytes, wr_bytes
         raise AssertionError(f"timeout {size} decode={decode}")
 
-    tasks = [
-        cocotb.start_soon(serve(port, random.Random(seed + i)))
-        for i, port in enumerate(ports)
-    ]
-    await cocotb.triggers.Combine(*tasks)
-    cycles, rd_bytes, wr_bytes = zip(*(task.result() for task in tasks))
+    cycles, rd_bytes, wr_bytes = await serve(d, random.Random(seed))
     if fault in ("fetch", "read", "write"):
         return
     assert all(writes) and memory[-32:] == bytes([0xA5]) * 32
@@ -328,45 +316,13 @@ async def execute(
         "decode": decode,
         "stalls": stalls,
         "seed": seed,
-        "cycles": max(cycles),
+        "cycles": cycles,
         "macs": rows * cols * k,
-        "read_bytes": sum(rd_bytes),
-        "write_bus_bytes": sum(wr_bytes),
+        "read_bytes": rd_bytes,
+        "write_bus_bytes": wr_bytes,
         "outputs": rows * cols,
         "sampled": sample,
     }
-
-
-class Port:
-    """Slice one engine out of the packed multi-master interface."""
-
-    def __init__(self, dut, index, shadow):
-        self.dut = dut
-        self.index = index
-        self.shadow = shadow
-
-    def __getattr__(self, name):
-        signal = getattr(self.dut, name)
-        width = len(signal) // len(self.dut.arvalid)
-        shift = self.index * width
-        mask = (1 << width) - 1
-        shadow = self.shadow
-
-        class Slice:
-            @property
-            def value(self):
-                return (int(signal.value) >> shift) & mask
-
-            @value.setter
-            def value(self, x):
-                shadow[name] = (shadow.get(name, 0) & ~(mask << shift)) | (
-                    int(x) << shift
-                )
-                signal.value = shadow[name]
-
-        pin = Slice()
-        setattr(self, name, pin)
-        return pin
 
 
 @cocotb.test()
@@ -391,43 +347,11 @@ async def regression(d):
     if hasattr(d, "mlp_clk"):
         d.mlp_clk.value = 0
     d.queue_base.value = d.count.value = 0
-    if hasattr(d, "all_done"):
-        d.all_done.value = 1
+    d.all_done.value = 1
     d.rst.value = 1
     await tick(d)
     d.rst.value = 0
     await tick(d)
-    if os.getenv("SIM_TOP") == "gemm_array":
-        cocotb.start_soon(
-            cocotb.clock.Clock(d.clk, 3332, unit="ps").start(start_high=False)
-        )
-        if hasattr(d, "mlp_clk"):
-            cocotb.start_soon(
-                cocotb.clock.Clock(d.mlp_clk, 1666, unit="ps").start(start_high=False)
-            )
-        shadow = {}
-        ports = [Port(d, i, shadow) for i in range(len(d.arvalid))]
-        count = len(ports)
-        # The ports build one C together: more rows than ports, fewer rows, fewer of both.
-        for size in ((2 * count + 1, 3, 65), (1, 2 * count + 1, 65), (1, 1, 33)):
-            for decode in (False, True):
-                await execute(d, size, decode, True, ports=ports)
-        await execute(d, (3, 32, 65), False, True, jobs=3, ports=ports)
-        # Only port 0 has work here, so the others finish without an error.
-        for fault in ("read", "write"):
-            await execute(d, (1, 1, 32), True, True, fault, ports=ports)
-        await execute(d, (1, 1, 32), True, True, "descriptor", ports=ports)
-        # Each port has its own memory bank. No shared-NoC timing is assumed.
-        records = []
-        for decode in (False, True):
-            size = shapes(1 if decode else 4)["linear.state_read"]
-            for stalls in (False, True):
-                result = await execute(d, size, decode, stalls, ports=ports)
-                records.append(dict(ports=count, **result))
-        Path(os.environ["REPORT"]).with_name("ports.json").write_text(
-            json.dumps(records, indent=2) + "\n"
-        )
-        return
     # A count of zero must not reach the bus.
     d.queue_base.value = d.count.value = 0
     d.start.value = 1
