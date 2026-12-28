@@ -68,8 +68,17 @@ def test_gemm(operator):
     run("gemm", plusargs=operator)
 
 
+def test_gemm_array():
+    run("gemm_array")
+
+
 def test_clocked(operator):
     run("clocked", plusargs=operator)
+
+
+def test_tc():
+    num_tc = BUILD.joinpath("num_tc.txt").read_text().strip()
+    run(f"tc{num_tc}", NUM_TC=num_tc)
 
 
 def test_vendor(operator):

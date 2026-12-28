@@ -3,6 +3,12 @@ project(vp815 NONE)
 enable_testing()
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 find_program(VERILATOR verilator)
+set(NUM_TC "32" CACHE STRING "Number of Tensor Cores (1, 8, 16, or 32)")
+set_property(CACHE NUM_TC PROPERTY STRINGS 1 8 16 32)
+if(NOT NUM_TC MATCHES "^(1|8|16|32)$")
+  message(FATAL_ERROR "NUM_TC must be 1, 8, 16, or 32")
+endif()
+file(WRITE "${CMAKE_BINARY_DIR}/num_tc.txt" "${NUM_TC}\n")
 set(SIM "verilator" CACHE STRING "cocotb simulator for every simulation target")
 include(cmake/CPM.cmake)
 include(cmake/XLS.cmake)
@@ -101,16 +107,44 @@ add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
 
+set(AXI_PORTS 4 CACHE STRING "Independent GEMM engines with AXI4 masters")
+if(NOT AXI_PORTS MATCHES "^([1-9]|1[0-6])$")
+  message(FATAL_ERROR "AXI_PORTS must be 1..16")
+endif()
+set(export_dir "${CMAKE_BINARY_DIR}/handoff")
+configure_file(rtl/array.v.in "${export_dir}/array.sv" @ONLY)
+file(GLOB export_scripts "${CMAKE_SOURCE_DIR}/fpga/vp815/*")
+set(export_stamp "${export_dir}/.stamp")
 set(LANE_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
 if(NOT LANE_STAGES MATCHES "^[1-9][0-9]*$")
   message(FATAL_ERROR "LANE_STAGES must be positive")
 endif()
 set(VENDOR_LANE "" CACHE FILEPATH "Optional self-contained clocked vendor lane Verilog")
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
+if(VERILATOR)
+  set(HANDOFF_LINT COMMAND "${VERILATOR}" --lint-only -Wno-fatal --top-module gemm_array
+    "${export_dir}/array.sv" "${export_dir}/gemm.sv" "${export_dir}/lane.sv" "${export_dir}/engine.sv")
+endif()
+add_custom_command(
+  OUTPUT "${export_stamp}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${export_dir}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${export_scripts} "${export_dir}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${clocked}/lane.sv" "${clocked}/engine.sv" "${clocked}/gemm.sv" "${export_dir}"
+  ${HANDOFF_LINT}
+  COMMAND "${CMAKE_COMMAND}" -E touch "${export_stamp}"
+  DEPENDS ${export_scripts} "${export_dir}/array.sv" "${clocked}/lane.sv" "${clocked}/engine.sv" "${clocked}/gemm.sv"
+  COMMENT "Exporting the synthesis handoff"
+  VERBATIM)
+add_custom_target(handoff ALL DEPENDS "${export_stamp}")
+
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
 xls_compile(SOURCE dslx/math/lane.x OUTPUT "${clocked}/lane.sv" PIPELINE_STAGES ${LANE_STAGES})
 configure_gemm(OUTPUT "${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/lane.sv" "${clocked}/gemm.sv")
+add_dependencies(handoff pipeline)
+add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm RTL_DIR "${rtl}"
+  SOURCES "${export_dir}/array.sv" "${clocked}/engine.sv" "${clocked}/lane.sv" "${clocked}/gemm.sv"
+  VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS handoff pipeline)
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
   SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/lane.sv" VERILATOR_ARGS -Wno-fatal
   TARGET_DEPENDS pipeline)
@@ -140,3 +174,40 @@ if(VENDOR_LANE)
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM)
 endif()
+add_custom_target(report
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONUTF8=1 "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/bench/report.py" "${CMAKE_BINARY_DIR}"
+  VERBATIM)
+
+# Each TC has two weight NAPs. One DDR4 Direct Connect master serves all TCs.
+set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
+xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
+xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
+xls_compile(SOURCE dslx/core/direct.x OUTPUT "${tc_dir}/direct.sv")
+configure_gemm(OUTPUT "${tc_dir}/gemm.sv" CLOCKED TC)
+configure_file(rtl/tc_array.v.in "${tc_dir}/tc_array.v" @ONLY)
+add_custom_command(
+  OUTPUT "${tc_dir}/array.sv"
+  COMMAND "${CMAKE_COMMAND}" "-DOUT=${tc_dir}/array.sv" "-DIN=${tc_dir}/fabric.sv;${tc_dir}/direct.sv;${tc_dir}/tc_array.v" -P "${CMAKE_SOURCE_DIR}/cmake/concat.cmake"
+  DEPENDS "${tc_dir}/fabric.sv" "${tc_dir}/direct.sv" "${tc_dir}/tc_array.v" "${CMAKE_SOURCE_DIR}/cmake/concat.cmake"
+  VERBATIM)
+if(VERILATOR)
+  set(TC_LINT COMMAND "${VERILATOR}" --lint-only --top-module gemm_array
+    "${tc_dir}/array.sv" "${tc_dir}/gemm.sv" "${tc_dir}/lane.sv" "${tc_dir}/engine.sv")
+endif()
+add_custom_command(
+  OUTPUT "${tc_dir}/.stamp"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${tc_dir}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${export_scripts} "${tc_dir}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${clocked}/lane.sv" "${tc_dir}"
+  ${TC_LINT}
+  COMMAND "${CMAKE_COMMAND}" -E touch "${tc_dir}/.stamp"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  DEPENDS ${export_scripts} "${clocked}/lane.sv" "${tc_dir}/engine.sv" "${tc_dir}/array.sv" "${tc_dir}/gemm.sv"
+  COMMENT "Linting the TC${NUM_TC} array"
+  VERBATIM)
+add_custom_target(tc${NUM_TC} ALL DEPENDS "${tc_dir}/.stamp")
+add_dependencies(tc${NUM_TC} pipeline)
+add_sim(NAME tc${NUM_TC} TOP gemm_array MODULE check_tc RTL_DIR "${tc_dir}" TEST test_tc
+  SOURCES "${tc_dir}/array.sv" "${tc_dir}/engine.sv" "${clocked}/lane.sv" "${tc_dir}/gemm.sv"
+  VERILATOR_ARGS --no-public-flat-rw --public-depth 1
+  ENV NUM_TC=${NUM_TC} TARGET_DEPENDS tc${NUM_TC})
