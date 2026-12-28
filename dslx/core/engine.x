@@ -531,6 +531,9 @@ fn test_rejects_bad_descriptors() {
     assert_eq(load(LOW | (Beat:1 << u32:160), HIGH).phase, ERROR);  // Reserved
     assert_eq(load(LOW | (Beat:1 << u32:192), HIGH).phase, ERROR);  // Unaligned A
     assert_eq(load(LOW | (Beat:1 << u32:232), HIGH).phase, ERROR);  // A beyond DDR4
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:104)).phase, ERROR);  // A scales beyond DDR4
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:168)).phase, ERROR);  // B scales beyond DDR4
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:232)).phase, ERROR);  // C beyond DDR4
     assert_eq(load(LOW, HIGH | (Beat:1 << u32:40)).phase, REQUEST);  // B is not in DDR4
 }
 

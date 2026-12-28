@@ -4,7 +4,6 @@ Each target has a manifest in build/sim/<name>.json. Nothing here compiles HDL.
 """
 
 import json
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,7 +11,6 @@ from pathlib import Path
 import pytest
 from cocotb_tools.runner import get_runner
 
-ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LANE_STAGES = "4"
 DEFAULT_NUM_TC = "32"
 
@@ -25,6 +23,8 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
     results.unlink(missing_ok=True)
     # Verilator calls every trace dump.vcd, so name each one after its simulation.
     trace = ["--trace-file", f"{name}.vcd"] if target["sim"] == "verilator" else []
+    # cocotb gives the simulator's own Python this path, whatever PYTHONPATH says.
+    sys.path.insert(0, str(build / "host"))
     get_runner(target["sim"]).test(
         test_module=target["module"],
         hdl_toplevel=target["top"],
@@ -35,12 +35,6 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
         plusargs=plusargs,
         waves=target["waves"],
         results_xml=str(results),
-        # The simulator embeds its own Python, which needs the import path.
-        extra_env={
-            "PYTHONPATH": os.pathsep.join(
-                [str(build / "host"), str(ROOT / "sim"), str(ROOT), *sys.path]
-            )
-        },
     )
 
 
