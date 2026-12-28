@@ -1,32 +1,11 @@
 // DDR4 Direct Connect (UG096). The 16 clients below are internal fabric channels,
 // each shared by two TCs. Only the 512-bit master reaches the DDR controller.
+import axi;
+
+type MasterIn = axi::MasterIn;
+type MasterOut = axi::MasterOut;
 type Half = uN[256];
 type Line = uN[512];
-
-pub struct MasterOut {
-    arvalid: bool,
-    araddr: u64,
-    arlen: u8,
-    rready: bool,
-    awvalid: bool,
-    awaddr: u64,
-    wvalid: bool,
-    wdata: Half,
-    wstrb: u32,
-    bready: bool,
-}
-
-pub struct MasterIn {
-    arready: bool,
-    rvalid: bool,
-    rdata: Half,
-    rresp: u2,
-    rlast: bool,
-    awready: bool,
-    wready: bool,
-    bvalid: bool,
-    bresp: u2,
-}
 
 pub struct DcIn {
     arready: bool,
