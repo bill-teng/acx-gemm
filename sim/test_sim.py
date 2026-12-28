@@ -12,7 +12,6 @@ from cocotb_tools.runner import get_runner
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = Path(os.environ.get("BUILD_DIR", ROOT / "build")).resolve()
-SIM = os.environ.get("SIM") or (BUILD / "sim.txt").read_text().strip()
 
 
 def manifest(name: str) -> dict:
@@ -23,14 +22,13 @@ def manifest(name: str) -> dict:
 
 def run(name: str, testcase: str | None = None, **extra_env: str) -> None:
     target = manifest(name)
-    assert target["sim"] == SIM, f"{name} was built for {target['sim']}, not {SIM}"
     results = Path(target["results"])
     results.unlink(missing_ok=True)
     # Verilator calls every trace dump.vcd, so name each one after its simulation.
-    trace = ["--trace-file", f"{name}.vcd"] if SIM == "verilator" else []
+    trace = ["--trace-file", f"{name}.vcd"] if target["sim"] == "verilator" else []
     # cocotb gives the simulator's own Python this path, whatever PYTHONPATH says.
     sys.path.insert(0, str(BUILD / "host"))
-    get_runner(SIM).test(
+    get_runner(target["sim"]).test(
         test_module=target["module"],
         hdl_toplevel=target["top"],
         hdl_toplevel_lang="verilog",
