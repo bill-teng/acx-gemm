@@ -41,7 +41,7 @@ function(xls_compile)
   set(tmp "${out_dir}/${out_stem}.tmp")
 
   set(codegen_deps "${opt}" "${XLS_BIN}/codegen_main")
-  if(XLS_PIPELINE_STAGES)
+  if(DEFINED XLS_PIPELINE_STAGES)
     set(stages_stamp "${out_dir}/${out_stem}.stages")
     file(GENERATE OUTPUT "${stages_stamp}" CONTENT "${XLS_PIPELINE_STAGES}\n")
     list(APPEND codegen_deps "${stages_stamp}")
