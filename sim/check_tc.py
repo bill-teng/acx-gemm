@@ -1,6 +1,7 @@
 """Check routing, arbitration and FP24 results across the GDDR6 NAPs and one DDR4 direct interface."""
 
 import random
+from collections import deque
 
 import acx
 import cocotb
@@ -16,13 +17,17 @@ DC_BYTES = 1 << DC_SIZE
 READ_STALL = 0.2
 WRITE_STALL = 0.35
 RESPONSE_STALL = 0.15
-# Beats each core reads per request, by decode mode. GDDR6 serves b, and DDR4 the rest.
-CORE_BEATS = {
-    False: {"queue": 1, "a": 36, "sa": 9, "sb": 3, "b": 24},
-    True: {"queue": 1, "a": 8, "sa": 1, "sb": 4, "b": 16},
+DDR_LATENCY = 30
+# The second reader of a core is faster, so its beats arrive before the first reader's.
+NAP_LATENCY = (45, 40)
+# Reads each core makes per job, by decode mode. GDDR6 serves b in beats, and DDR4 the rest
+# in lines. A row of A starts in the middle of a line, so its four beats span three lines.
+CORE_READS = {
+    False: {"queue": 1, "a": 9, "sa": 3, "sb": 3, "b": 12},
+    True: {"queue": 1, "a": 3, "sa": 1, "sb": 4, "b": 16},
 }
 # Limits for 32 cores. Memory always stalls at random here, so they leave about 10%.
-CYCLE_LIMITS = {False: 11200, True: 3300}
+CYCLE_LIMITS = {False: 1380, True: 775}
 
 
 def field(word, i, width=1):
@@ -47,13 +52,13 @@ async def run(d, decode, k, seed):
     assert d.ready.value
     await tick(d)
     d.start.value = 0
-    pending = {}
+    # Reads in flight on every NAP, and then on DDR4. Each finishes in order.
+    pending = [deque() for _ in range(NAPS + 1)]
     sent = set()
-    aw = wd = None
-    response = False
+    aws, wds, responses = deque(), deque(), deque()
     touched = [0] * NAPS
     counts = {"queue": 0, "a": 0, "sa": 0, "sb": 0, "b": 0}
-    early = parallel = 0
+    early = parallel = overlaps = 0
     memory = {}
     ddr = [
         ("queue", addr_queue, queue),
@@ -67,9 +72,13 @@ async def run(d, decode, k, seed):
         d.dc_arready.value = rar = rng.random() > READ_STALL
         d.dc_awready.value = wa = rng.random() > WRITE_STALL
         d.dc_wready.value = ww = rng.random() > WRITE_STALL
-        d.dc_bvalid.value = response
+        responding = bool(responses) and responses[0] <= cycle
+        d.dc_bvalid.value = responding
         data = valid = 0
-        for i, (word, due) in pending.items():
+        for i, queue in enumerate(pending):
+            if not queue:
+                continue
+            word, due = queue[0]
             if i not in sent and (cycle < due or rng.random() < RESPONSE_STALL):
                 continue
             sent.add(i)
@@ -88,7 +97,7 @@ async def run(d, decode, k, seed):
 
         assert not get("error")
         if get("done"):
-            assert not pending and not response and aw is None and wd is None
+            assert not any((*pending, aws, wds, responses))
             await tick(d)
             break
         requests = get("arvalid") & ar
@@ -96,9 +105,9 @@ async def run(d, decode, k, seed):
         assert not (get("awvalid") | get("wvalid"))
         for i in list(sent):
             if field(accepts, i):
-                del pending[i]
+                pending[i].popleft()
                 sent.remove(i)
-            elif i < NAPS and i % 2 and i - 1 in pending and not field(valid, i - 1):
+            elif i < NAPS and i % 2 and not field(valid, i - 1):
                 early += 1
         if requests:
             aa = get("araddr")
@@ -106,7 +115,6 @@ async def run(d, decode, k, seed):
             for i in range(NAPS):
                 if not field(requests, i):
                     continue
-                assert i not in pending
                 address = field(aa, i, 64)
                 t = i // 2
                 offset = address - addr_b
@@ -117,15 +125,12 @@ async def run(d, decode, k, seed):
                 counts["b"] += 1
                 if i % 2 == 0 and field(requests, i + 1):
                     parallel += 1
-                pending[i] = (
-                    int.from_bytes(b[offset : offset + 32], "little"),
-                    cycle + (5 if i % 2 == 0 else 1),
-                )
+                word = int.from_bytes(b[offset : offset + 32], "little")
+                pending[i].append((word, cycle + NAP_LATENCY[i % 2]))
         if rar and get("dc_arvalid"):
             pos = get("dc_araddr")
             assert (
                 pos % DC_BYTES == 0
-                and NAPS not in pending
                 and get("dc_arsize") == DC_SIZE
                 and get("dc_arlen") == 0
             )
@@ -138,18 +143,17 @@ async def run(d, decode, k, seed):
                     counts[name] += 1
                     hits += 1
             assert hits == 1, hex(pos)
-            pending[NAPS] = (int.from_bytes(line, "little"), cycle + 2)
-        if response and get("dc_bready"):
-            response = False
+            pending[NAPS].append((int.from_bytes(line, "little"), cycle + DDR_LATENCY))
+            overlaps += len(pending[NAPS]) > 1
+        if responding and get("dc_bready"):
+            responses.popleft()
         if wa and get("dc_awvalid"):
-            assert aw is None
-            aw = get("dc_awaddr")
-            assert aw % DC_BYTES == 0 and get("dc_awsize") == DC_SIZE
+            aws.append(get("dc_awaddr"))
+            assert aws[-1] % DC_BYTES == 0 and get("dc_awsize") == DC_SIZE
         if ww and get("dc_wvalid"):
-            assert wd is None
-            wd = (get("dc_wdata"), get("dc_wstrb"))
-        if aw is not None and wd is not None:
-            word, enable = wd
+            wds.append((get("dc_wdata"), get("dc_wstrb")))
+        if aws and wds:
+            aw, (word, enable) = aws.popleft(), wds.popleft()
             for off in range(DC_BYTES):
                 if field(enable, off):
                     assert (
@@ -157,21 +161,20 @@ async def run(d, decode, k, seed):
                         and addr_c <= aw + off < addr_c + 3 * m * n
                     )
                     memory[aw + off] = field(word, off, 8)
-            response = True
-            aw = wd = None
+            responses.append(cycle + DDR_LATENCY)
         await tick(d)
     else:
         raise AssertionError("the array never finished")
-    assert all(touched) and parallel and early
-    beats = {name: CORES * count for name, count in CORE_BEATS[decode].items()}
-    assert counts == beats, f"read beats {counts}, expected {beats}"
+    assert all(touched) and parallel and early and overlaps
+    reads = {name: CORES * count for name, count in CORE_READS[decode].items()}
+    assert counts == reads, f"made reads {counts}, expected {reads}"
     assert len(memory) == 3 * m * n
     got_words = [
         int.from_bytes(bytes(memory[addr_c + 3 * j + h] for h in range(3)), "little")
         for j in range(m * n)
     ]
     assert_fp24_equal(got_words, expected(a, b, sa, sb, m, n, k))
-    cocotb.log.info("decode=%s: %d cycles, read beats %s", decode, cycle + 1, counts)
+    cocotb.log.info("decode=%s: %d cycles, reads %s", decode, cycle + 1, counts)
     check_cycles(cycle + 1, CYCLE_LIMITS[decode], stalls=False)
 
 

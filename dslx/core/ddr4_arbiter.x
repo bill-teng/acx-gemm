@@ -1,11 +1,37 @@
 // DDR4 Direct Connect (UG096). The 16 clients below are internal fabric channels,
 // each shared by two TCs. Only the 512-bit master reaches the DDR controller.
-import axi;
-
-type MasterIn = axi::MasterIn;
-type MasterOut = axi::MasterOut;
+// Up to 64 reads and 64 writes are in flight. All use ID 0, so they finish in order.
 type Half = uN[256];
 type Line = uN[512];
+
+// What a pair of TCs asks for. A read covers one line, or half of one.
+pub struct Request {
+    arvalid: bool, araddr: u40, whole_line: bool, arid: u3, ar_tc: u1,
+    rready: bool,
+    wvalid: bool, awaddr: u40, wdata: Half, wstrb: u32, w_tc: u1,
+}
+
+pub struct Grant {
+    arready: bool,
+    rvalid: bool,
+    wready: bool,
+    bvalid: bool,
+}
+
+// A line on its way to a TC. `high` picks the half to deliver if it is not a whole line.
+pub struct Reply {
+    data: Line,
+    resp: u2,
+    whole_line: bool,
+    high: bool,
+    id: u3,
+    tc: u1,
+}
+
+pub struct WriteReply {
+    resp: u2,
+    tc: u1,
+}
 
 pub struct DcIn {
     arready: bool,
@@ -31,144 +57,110 @@ pub struct DcOut {
     bready: bool,
 }
 
-const IDLE = u4:0;
-const DC_AR = u4:1;
-const DC_R = u4:2;
-const CLIENT_R = u4:3;
-const DC_AW_W = u4:4;
-const DC_B = u4:5;
-const CLIENT_B = u4:6;
-
-// Exact width = 628 bits to match tc_array.v.in.
-pub struct DCState {
-    phase: u4,
+struct Reader {
     client: u4,
-    addr: u40,
-    pair: bool,
-    data: Line,
-    mask: u64,
-    resp: u2,
-    half: bool,
+    tc: u1,
+    id: u3,
+    whole_line: bool,
+    high: bool,
 }
 
-fn find_client(requests: MasterOut[16], start: u4) -> (bool, u4, MasterOut) {
-    unroll_for! (k, (found, idx, req)): (u32, (bool, u4, MasterOut)) in u32:0..u32:16 {
-        let i = start + (k as u4);
-        let q = requests[i];
-        let want = q.arvalid || (q.awvalid && q.wvalid);
-        if !found && want { (true, i, q) } else { (found, idx, req) }
-    }((false, start, zero!<MasterOut>()))
+struct Writer {
+    client: u4,
+    tc: u1,
 }
+
+// Exact width = 1651 bits to match tc_array.v.in.
+pub struct State {
+    ar_valid: bool, ar_line: u34, reader: Reader, ar_client: u4,
+    readers: Reader[64], oldest_read: u6, reads: u7,
+    aw_valid: bool, w_valid: bool, aw_line: u34, wdata: Line, wstrb: u64, w_client: u4,
+    writers: Writer[64], oldest_write: u6, writes: u7,
+}
+
+// Finds the first client that wants a turn, starting after the last one that had one.
+fn next_client(wants: bool[16], last: u4) -> (bool, u4) {
+    unroll_for! (k, (found, client)): (u32, (bool, u4)) in u32:0..u32:16 {
+        let i = last + u4:1 + (k as u4);
+        if !found && wants[i] { (true, i) } else { (found, client) }
+    }((false, last))
+}
+
+fn is_high(addr: u40) -> bool { ((addr >> u32:5) as u1) as bool }
 
 pub fn ddr4_arbiter(
-    s: DCState, requests: MasterOut[16], dc: DcIn,
-) -> (DCState, MasterIn[16], DcOut) {
-    let (found, next_c, next_q) = find_client(requests, s.client);
-    let q = requests[s.client];
-    let hi = ((s.addr >> u40:5) as u1) as bool;
+    s: State, requests: Request[16], dc: DcIn,
+) -> (State, Grant[16], Reply, WriteReply, DcOut) {
+    // Reads
+    let arvalid = s.ar_valid && s.reads != u7:64;
+    let ar_sent = arvalid && dc.arready;
+    let (reads, ar_client) = next_client(map(requests, |q: Request| -> bool { q.arvalid }), s.ar_client);
+    let takes_read = reads && (!s.ar_valid || ar_sent);
+    let ar = requests[ar_client];
+    let reader = s.readers[s.oldest_read];
+    let rready = requests[reader.client].rready;
+    let read_done = dc.rvalid && rready;
 
-    let dc_out = DcOut {
-        arvalid: s.phase == DC_AR,
-        araddr: s.addr & !u40:63,
-        rready: s.phase == DC_R,
-        awvalid: s.phase == DC_AW_W && !s.half,
-        awaddr: s.addr & !u40:63,
-        wvalid: s.phase == DC_AW_W && !s.pair,
-        wdata: s.data,
-        wstrb: s.mask,
-        bready: s.phase == DC_B,
-    };
+    // Writes
+    let aw_left = s.aw_valid && !dc.awready;
+    let w_left = s.w_valid && !dc.wready;
+    let (writes, w_client) = next_client(map(requests, |q: Request| -> bool { q.wvalid }), s.w_client);
+    let takes_write = writes && !aw_left && !w_left && s.writes != u7:64;
+    let w = requests[w_client];
+    let w_high = is_high(w.awaddr);
+    let writer = s.writers[s.oldest_write];
 
-    let (ns, c_idx, c_reply) = match s.phase {
-        IDLE => {
-            if !found {
-                (s, s.client, zero!<MasterIn>())
-            } else if next_q.arvalid {
-                let st = DCState {
-                    phase: DC_AR,
-                    client: next_c,
-                    addr: next_q.araddr as u40,
-                    pair: next_q.arlen != u8:0,
-                    data: Line:0,
-                    mask: u64:0,
-                    resp: u2:0,
-                    half: false,
-                };
-                (st, next_c, MasterIn { arready: true, ..zero!<MasterIn>() })
-            } else {
-                let w_hi = ((next_q.awaddr >> u64:5) as u1) as bool;
-                let st = DCState {
-                    phase: DC_AW_W,
-                    client: next_c,
-                    addr: next_q.awaddr as u40,
-                    pair: false, // reused as w_done in DC_AW_W
-                    data: if w_hi { (next_q.wdata as Line) << u32:256 } else { next_q.wdata as Line },
-                    mask: if w_hi { (next_q.wstrb as u64) << u32:32 } else { next_q.wstrb as u64 },
-                    resp: u2:0,
-                    half: false, // reused as aw_done in DC_AW_W
-                };
-                (st, next_c, MasterIn { awready: true, wready: true, ..zero!<MasterIn>() })
+    let next = State {
+        ar_valid: takes_read || (s.ar_valid && !ar_sent),
+        ar_line: if takes_read { (ar.araddr >> u32:6) as u34 } else { s.ar_line },
+        reader: if takes_read {
+            Reader {
+                client: ar_client, tc: ar.ar_tc, id: ar.arid, whole_line: ar.whole_line,
+                high: is_high(ar.araddr)
             }
-        },
-        DC_AR => {
-            let ns = if dc.arready { DCState { phase: DC_R, ..s } } else { s };
-            (ns, s.client, zero!<MasterIn>())
-        },
-        DC_R => {
-            let ns = if dc.rvalid {
-                let r = if dc.rlast { dc.rresp } else { u2:2 };
-                DCState { phase: CLIENT_R, data: dc.rdata, resp: r, ..s }
-            } else {
-                s
-            };
-            (ns, s.client, zero!<MasterIn>())
-        },
-        CLIENT_R => {
-            let beat = if hi { (s.data >> u32:256) as Half } else { s.data as Half };
-            let reply = MasterIn {
-                rvalid: true, rdata: beat, rresp: s.resp, rlast: !s.pair, ..zero!<MasterIn>()
-            };
-            let ns = if !q.rready {
-                s
-            } else if s.pair {
-                let next_addr = s.addr + u40:32;
-                let same_line = (next_addr & !u40:63) == (s.addr & !u40:63);
-                DCState {
-                    phase: if same_line { CLIENT_R } else { DC_AR },
-                    addr: next_addr,
-                    pair: false,
-                    ..s
-                }
-            } else {
-                DCState { phase: IDLE, client: s.client + u4:1, ..zero!<DCState>() }
-            };
-            (ns, s.client, reply)
-        },
-        DC_AW_W => {
-            let aw_ok = s.half || dc.awready;
-            let w_ok = s.pair || dc.wready;
-            let ns = if aw_ok && w_ok {
-                DCState { phase: DC_B, half: false, pair: false, ..s }
-            } else {
-                DCState { half: aw_ok, pair: w_ok, ..s }
-            };
-            (ns, s.client, zero!<MasterIn>())
-        },
-        DC_B => {
-            let ns = if dc.bvalid { DCState { phase: CLIENT_B, resp: dc.bresp, ..s } } else { s };
-            (ns, s.client, zero!<MasterIn>())
-        },
-        _ => {
-            let reply = MasterIn { bvalid: true, bresp: s.resp, ..zero!<MasterIn>() };
-            let ns = if q.bready {
-                DCState { phase: IDLE, client: s.client + u4:1, ..zero!<DCState>() }
-            } else {
-                s
-            };
-            (ns, s.client, reply)
-        },
+        } else { s.reader },
+        ar_client: if takes_read { ar_client } else { s.ar_client },
+        readers: if ar_sent {
+            update(s.readers, s.oldest_read + (s.reads as u6), s.reader)
+        } else { s.readers },
+        oldest_read: s.oldest_read + (read_done as u6),
+        reads: s.reads + (ar_sent as u7) - (read_done as u7),
+        aw_valid: takes_write || aw_left,
+        w_valid: takes_write || w_left,
+        aw_line: if takes_write { (w.awaddr >> u32:6) as u34 } else { s.aw_line },
+        wdata: if takes_write {
+            if w_high { w.wdata ++ Half:0 } else { w.wdata as Line }
+        } else { s.wdata },
+        wstrb: if takes_write {
+            if w_high { w.wstrb ++ u32:0 } else { w.wstrb as u64 }
+        } else { s.wstrb },
+        w_client: if takes_write { w_client } else { s.w_client },
+        writers: if takes_write {
+            update(s.writers, s.oldest_write + (s.writes as u6), Writer { client: w_client, tc: w.w_tc })
+        } else { s.writers },
+        oldest_write: s.oldest_write + (dc.bvalid as u6),
+        writes: s.writes + (takes_write as u7) - (dc.bvalid as u7),
     };
-
-    let replies = update(zero!<MasterIn[16]>(), c_idx, c_reply);
-    (ns, replies, dc_out)
+    let grants = for (i, grants) in u32:0..u32:16 {
+        update(grants, i, Grant {
+            arready: takes_read && ar_client == i as u4,
+            rvalid: dc.rvalid && reader.client == i as u4,
+            wready: takes_write && w_client == i as u4,
+            bvalid: dc.bvalid && writer.client == i as u4,
+        })
+    }(zero!<Grant[16]>());
+    let reply = Reply {
+        data: dc.rdata, resp: if dc.rlast { dc.rresp } else { u2:2 },
+        whole_line: reader.whole_line, high: reader.high, id: reader.id,
+        tc: reader.tc,
+    };
+    let dc_out = DcOut {
+        arvalid, araddr: s.ar_line ++ u6:0, rready,
+        awvalid: s.aw_valid, awaddr: s.aw_line ++ u6:0,
+        wvalid: s.w_valid, wdata: s.wdata, wstrb: s.wstrb, bready: true,
+    };
+    (next, grants, reply, WriteReply { resp: dc.bresp, tc: writer.tc }, dc_out)
 }
+
+#[test]
+fn test_state_matches_the_register() { assert_eq(bit_count<State>(), u32:1651); }

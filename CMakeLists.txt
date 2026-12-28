@@ -48,8 +48,10 @@ add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
   TARGET_DEPENDS gemm)
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
   -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
-  "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
+foreach(module engine fabric ddr4_arbiter)
+  add_test(NAME ${module} COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
+    "${CMAKE_SOURCE_DIR}/dslx/core/${module}.x")
+endforeach()
 
 set(AXI_PORTS 4 CACHE STRING "Independent GEMM engines with AXI4 masters")
 if(NOT AXI_PORTS MATCHES "^([1-9]|1[0-6])$")
@@ -78,7 +80,7 @@ add_custom_command(
   VERBATIM)
 add_custom_target(handoff ALL DEPENDS "${export_stamp}")
 
-xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
+xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv")
 xls_compile(SOURCE dslx/math/mac.x OUTPUT "${clocked}/mac.sv" PIPELINE_STAGES ${MAC_STAGES})
 configure_gemm("${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
@@ -118,11 +120,13 @@ set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
-configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
+configure_gemm("${tc_dir}/gemm.sv" CLOCKED)
 configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
+# Verilator sees loops between the routers because each has one wide output for unrelated signals.
+set(tc_flags -Wno-UNOPTFLAT)
 if(VERILATOR)
-  set(TC_LINT COMMAND "${VERILATOR}" --lint-only --top-module gemm_array
+  set(TC_LINT COMMAND "${VERILATOR}" --lint-only ${tc_flags} --top-module gemm_array
     ${tc_rtl} "${tc_dir}/mac.sv")
 endif()
 add_custom_command(
@@ -140,5 +144,5 @@ add_custom_target(tc${NUM_TC} ALL DEPENDS "${tc_dir}/.stamp")
 add_dependencies(tc${NUM_TC} pipeline)
 add_sim(NAME tc${NUM_TC} TOP gemm_array MODULE check_tc RTL_DIR "${tc_dir}" TEST test_tc
   SOURCES ${tc_rtl} "${clocked}/mac.sv"
-  VERILATOR_ARGS --no-public-flat-rw --public-depth 1
+  VERILATOR_ARGS ${tc_flags} --no-public-flat-rw --public-depth 1
   TARGET_DEPENDS tc${NUM_TC})
