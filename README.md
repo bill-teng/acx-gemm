@@ -4,19 +4,22 @@ This project computes C = A × B with MXINT8 inputs and packed FP24 outputs. A s
 
 ## Run the Python checks
 
-From the repository root, use uv to prepare the local tools. Skip the first command if you already have a Python 3.12 environment in `.venv`.
+Set up the `check` group once from the repository root. Skip the first command if you already have a Python 3.12 environment in `.venv`.
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python --group lint --group sim
-.venv/bin/cmake -S cmake/check -B build/check
+uv pip install --python .venv/bin/python --group check
 ```
 
-[pyproject.toml](pyproject.toml) is the only dependency list. The `lint` group holds ruff and the `sim` group holds cmake, cocotb, pytest, numpy and torch. This install reads `pyproject.toml` directly and writes no `uv.lock`.
+The [project configuration](pyproject.toml) combines the `lint` and `test` groups and configures Ruff and pytest. To run each check locally, use the prepared environment.
 
-Run `.venv/bin/cmake --build build/check --target check` to check lint, formatting, and the Python tests under `tests/`. This target works without the FPGA toolchain. Install any dependencies required by your branch's tests in the same environment.
+```sh
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync python -m pytest
+```
 
-The Codex Stop hook invokes the same target. Install `jq` on your PATH and review the project hook in `/hooks`. If checks fail, Codex gets one correction pass. The hook reports remaining failures without requesting another pass.
+For Codex, install `jq` on your PATH and review the Stop hook in `/hooks`. The hook runs all three checks offline, reports failures together, and requests at most one correction pass. It leaves `uv.lock` unchanged. Repeat the install command when dependencies change.
 
 ## TC32 memory topology
 

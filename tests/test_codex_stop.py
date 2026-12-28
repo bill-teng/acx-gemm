@@ -17,15 +17,9 @@ def checkout(tmp_path):
     subprocess.run(["git", "init", "-q", root], check=True)
     (root / ".codex").mkdir()
     shutil.copy(ROOT / ".codex/hooks.json", root / ".codex")
-    shutil.copytree(ROOT / "cmake/check", root / "cmake/check")
     (root / "tests").mkdir()
     (root / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
-    shutil.copy(ROOT / "ruff.toml", root)
-    subprocess.run(
-        [root / ".venv/bin/cmake", "-S", "cmake/check", "-B", "build/check"],
-        cwd=root,
-        check=True,
-    )
+    shutil.copy(ROOT / "pyproject.toml", root)
     (root / "tests/test_example.py").write_text("def test_ok():\n    assert True\n")
     return root
 
@@ -48,10 +42,15 @@ def stop(root, active=False):
 def test_clean_stop(checkout):
     (checkout / "build-probe").mkdir()
     (checkout / "build-probe/generated.py").write_text("invalid syntax!")
+    (checkout / "sim").mkdir()
+    (checkout / "sim/test_sim.py").write_text(
+        "def test_needs_rtl():\n    assert False\n"
+    )
     for active in (False, True):
         result = stop(checkout, active)
         assert result.returncode == 0, result.stderr
         assert result.stdout == result.stderr == ""
+    assert not (checkout / "uv.lock").exists()
 
 
 @pytest.mark.parametrize(
@@ -89,4 +88,4 @@ def test_missing_tools(checkout):
     (checkout / ".venv").unlink()
     result = stop(checkout)
     assert result.returncode == CONTINUE_TURN
-    assert "cmake" in result.stderr
+    assert ".venv" in result.stderr

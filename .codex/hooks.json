@@ -5,9 +5,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cd \"$(git rev-parse --show-toplevel)\" || exit 1; out=$(.venv/bin/cmake --build build/check --target check 2>&1) || jq --arg msg \"$out\" 'if .stop_hook_active then {systemMessage: $msg} else $msg | halt_error(2) end'",
+            "command": "cd \"$(git rev-parse --show-toplevel)\" || exit 1; out=$(uv run --no-sync --no-cache --offline sh -c 'rc=0; ruff check --no-cache --no-fix . || rc=1; ruff format --no-cache --check . || rc=1; python -B -m pytest || rc=1; exit \"$rc\"' 2>&1) || jq --arg msg \"$(printf '%.12000s' \"$out\")\" 'if .stop_hook_active then {systemMessage: $msg} else $msg | halt_error(2) end'",
             "timeout": 180,
-            "statusMessage": "Running the CMake check target"
+            "statusMessage": "Checking Python lint, formatting, and tests with uv"
           }
         ]
       }

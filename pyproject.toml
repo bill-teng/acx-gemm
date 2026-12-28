@@ -11,6 +11,10 @@ test = [
     "pytest==9.2.0",
     "torch==2.15.0",
 ]
+check = [
+    { include-group = "lint" },
+    { include-group = "test" },
+]
 sim = [
     { include-group = "test" },
     "cmake==4.5.1",
@@ -19,3 +23,17 @@ sim = [
 
 [tool.uv]
 package = false
+
+[tool.ruff]
+target-version = "py312"
+extend-exclude = ["build", "build-*"]
+
+[tool.ruff.lint]
+extend-select = ["PLR2004", "S602", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"subprocess".msg = "Prefer a library API. Document any required external tool at the import."
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider"
