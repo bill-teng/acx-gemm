@@ -10,7 +10,7 @@ From the repository root, run all Python checks with the project environment act
 tox
 ```
 
-The command runs Ruff lint, Ruff formatting checks, and pytest. It runs all three even if one fails and exits nonzero on any failure.
+Tox runs Ruff lint and formatting checks, then runs pytest when the `tests/` directory exists. It continues after failures and exits nonzero if any check fails.
 
 ### One-time setup
 
@@ -24,7 +24,7 @@ source .venv/bin/activate
 
 The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
 
-For Codex, install `jq` on your PATH and review [the Stop hook](.codex/stop.sh) before trusting it in `/hooks`. It runs `tox` and requests at most one correction pass.
+Review [the Codex Stop hook](.codex/hooks.json) in `/hooks` before trusting it. It runs tox from the repository root and requests another correction pass on every failure.
 
 ## TC32 memory topology
 

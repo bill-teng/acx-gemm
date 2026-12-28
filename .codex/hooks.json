@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"$(git rev-parse --show-toplevel)/.codex/stop.sh\"",
+            "command": ".venv/bin/tox -q >&2 || exit 2",
             "timeout": 180,
             "statusMessage": "Checking Python lint, formatting, and tests with tox"
           }

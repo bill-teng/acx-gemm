@@ -30,12 +30,12 @@ env_list = ["check"]
 
 [tool.tox.env.check]
 package = "skip"
-allowlist_externals = ["{tox_root}/.venv/bin/*"]
+allowlist_externals = ["{tox_root}/.venv/bin/ruff", "sh"]
 ignore_errors = true
 commands = [
     ["{tox_root}/.venv/bin/ruff", "check", "--no-cache", "--no-fix", "."],
     ["{tox_root}/.venv/bin/ruff", "format", "--no-cache", "--check", "."],
-    ["{tox_root}/.venv/bin/python", "-B", "-m", "pytest"],
+    ["sh", "-c", "test ! -d tests || exec .venv/bin/python -B -m pytest tests"],
 ]
 
 [tool.ruff]
