@@ -83,7 +83,7 @@ Build the RTL and run every simulation through a separate tox environment. The d
 tox -e sim
 ```
 
-The run first installs the non-Python tools (CMake, a C++ compiler, GNU Make, and Verilator) into a micromamba environment named `acx-gemm`. Their versions are pinned under `tool.tox.env.sim` in [pyproject.toml](pyproject.toml).
+The run first installs the non-Python tools (CMake, a C++ compiler, GNU Make, and Verilator) into a micromamba environment named `acx-gemm`. Their versions are pinned under `env.sim` in [tox.toml](tox.toml).
 
 Each run reconfigures `build` from scratch, so pass CMake options on every run, for example `tox -e sim -- -DNUM_TC=8`.
 
