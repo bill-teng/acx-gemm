@@ -2,21 +2,6 @@
 # a small inline Python invocation calls cocotb_tools.runner for every backend
 # named by SIM.
 
-execute_process(
-  COMMAND "${Python3_EXECUTABLE}" -c
-    "from cocotb_tools.runner import SUPPORTED_RUNNERS; print(';'.join(sorted(SUPPORTED_RUNNERS)))"
-  OUTPUT_VARIABLE COCOTB_SIMS
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  RESULT_VARIABLE _cocotb_rc)
-if(NOT _cocotb_rc EQUAL 0)
-  message(FATAL_ERROR "Failed to list cocotb simulators via ${Python3_EXECUTABLE}")
-endif()
-if(NOT SIM IN_LIST COCOTB_SIMS)
-  message(FATAL_ERROR "SIM=${SIM} is not a cocotb runner. Use one of: ${COCOTB_SIMS}")
-endif()
-set_property(CACHE SIM PROPERTY STRINGS ${COCOTB_SIMS})
-file(WRITE "${CMAKE_BINARY_DIR}/sim.txt" "${SIM}\n")
-
 if(SIM STREQUAL "verilator" AND NOT VERILATOR)
   message(FATAL_ERROR "SIM=verilator needs verilator; set VERILATOR or pick another SIM")
 endif()
