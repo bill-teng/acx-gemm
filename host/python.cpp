@@ -1,5 +1,4 @@
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/vector.h>
 
 #include "gemm.hpp"
 
@@ -37,6 +36,5 @@ NB_MODULE(acx, m) {
       .def_ro("sa_base", &descriptor::sa_base)
       .def_ro("sb_base", &descriptor::sb_base)
       .def_ro("c_base", &descriptor::c_base)
-      .def("split", &acx::split, "engines"_a)
       .def("__bytes__", [](const descriptor& self) { return nb::bytes(&self, sizeof(self)); });
 }
