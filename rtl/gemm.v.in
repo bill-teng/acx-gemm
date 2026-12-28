@@ -1,9 +1,12 @@
-module gemm #(
+@GEMM_DEFINES@module gemm #(
     parameter [31:0] INDEX = 0,
     parameter [31:0] ENGINES = 1
 )(
     input wire clk,
-@GEMM_MLP_CLK_PORT@    input wire rst,
+`ifdef GEMM_CLOCKED
+    input wire mlp_clk,
+`endif
+    input wire rst,
     input wire start,
     input wire [63:0] queue_base,
     input wire [31:0] count,
@@ -36,7 +39,7 @@ module gemm #(
     output wire [255:0] wdata,
     output wire [31:0] wstrb,
     output wire bready,
-@GEMM_WEIGHT_PORT@    output wire [2:0] arsize,
+    output wire [2:0] arsize,
     output wire [2:0] awsize,
     output wire [1:0] arburst,
     output wire [1:0] awburst,
@@ -57,9 +60,69 @@ module gemm #(
   wire [4095:0] next_state;
   wire [23:0] result;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
-@GEMM_LANE_INST@
+`ifdef GEMM_CLOCKED
+  wire valid, launch;
+  reg req_toggle;
+  always @(posedge clk) begin
+    if (rst) req_toggle <= 1'b0;
+    else if (launch) req_toggle <= ~req_toggle;
+  end
+  reg req_mlp_d1, req_mlp_d2;
+  always @(posedge mlp_clk) begin
+    if (rst) begin
+      req_mlp_d1 <= 1'b0;
+      req_mlp_d2 <= 1'b0;
+    end else begin
+      req_mlp_d1 <= req_toggle;
+      req_mlp_d2 <= req_mlp_d1;
+    end
+  end
+  wire lane_in_valid = req_mlp_d1 ^ req_mlp_d2;
+  wire lane_out_valid;
+  wire [23:0] lane_out;
+  lane arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(lane_in_valid), .out_valid(lane_out_valid),
+    .a(state[4095:3840]), .b(state[3839:3584]), .sa(state[3583:3576]), .sb(state[3575:3568]),
+    .acc(state[3567:3544]), .out(lane_out));
+  reg resp_toggle;
+  reg [23:0] resp_data;
+  always @(posedge mlp_clk) begin
+    if (rst) begin
+      resp_toggle <= 1'b0;
+      resp_data <= 24'b0;
+    end else if (lane_out_valid) begin
+      resp_toggle <= ~resp_toggle;
+      resp_data <= lane_out;
+    end
+  end
+  reg resp_clk_d1, resp_clk_d2;
+  reg [23:0] resp_data_clk;
+  always @(posedge clk) begin
+    if (rst) begin
+      resp_clk_d1 <= 1'b0;
+      resp_clk_d2 <= 1'b0;
+      resp_data_clk <= 24'b0;
+    end else begin
+      resp_clk_d1 <= resp_toggle;
+      resp_clk_d2 <= resp_clk_d1;
+      resp_data_clk <= resp_data;
+    end
+  end
+  assign valid = resp_clk_d1 ^ resp_clk_d2;
+  assign result = resp_data_clk;
+`else
+  lane arithmetic(.a(state[4095:3840]), .b(state[3839:3584]),
+    .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]), .out(result));
+`endif
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
-    .result(result), @GEMM_RESULT_VALID@ .out({next_state, {ready, done, error, arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}@GEMM_OUT_EXTRA@}));
+    .result(result),
+`ifdef GEMM_CLOCKED
+    .result_valid(valid),
+`endif
+    .out({next_state, {ready, done, error, arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}
+`ifdef GEMM_CLOCKED
+      , launch
+`endif
+    }));
   assign arsize = 3'd5;
   assign awsize = 3'd5;
   assign arburst = 2'd1;
