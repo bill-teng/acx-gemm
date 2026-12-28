@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/stop_hook.py\" claude",
+            "timeout": 180,
+            "statusMessage": "Running repository checks with tox"
+          }
+        ]
+      }
+    ]
+  }
+}

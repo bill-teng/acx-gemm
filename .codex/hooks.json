@@ -5,15 +5,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".venv/bin/tox -q >&2 || exit 2",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/tools/stop_hook.py\" codex",
             "timeout": 180,
-            "statusMessage": "Checking Python lint, formatting, and tests with tox"
-          },
-          {
-            "type": "command",
-            "command": ".venv/bin/tox -q -e aislop >&2 || exit 2",
-            "timeout": 180,
-            "statusMessage": "Checking changed files with aislop"
+            "statusMessage": "Running repository checks with tox"
           }
         ]
       }

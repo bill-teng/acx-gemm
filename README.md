@@ -24,15 +24,23 @@ source .venv/bin/activate
 
 The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
 
-### Codex Stop hooks
+### Agent Stop hooks
 
-Install [aislop](https://github.com/scanaislop/aislop) once with Node.js 20 or newer. Make sure `aislop` is on the PATH used by Codex.
+Install [aislop](https://github.com/scanaislop/aislop) once with Node.js 20 or newer. Make sure `aislop` is on the PATH used by your agent.
 
 ```sh
 npm install -g aislop@0.25.1
 ```
 
-Review [both Stop commands](.codex/hooks.json) in `/hooks` before trusting them. Each runs a separate tox environment and requests another correction pass on failure.
+Codex, Claude Code, and Antigravity (`agy`) run both tox environments below when the agent finishes a turn. If a check fails, the agent gets the output and is asked for another correction pass. Turns in plan mode skip the checks. All three hooks call [tools/stop_hook.py](tools/stop_hook.py).
+
+| Agent | Configuration |
+|---|---|
+| Codex | [.codex/hooks.json](.codex/hooks.json) |
+| Claude Code | [.claude/settings.json](.claude/settings.json) |
+| Antigravity | [.agents/hooks.json](.agents/hooks.json) |
+
+In Codex, review the hook in `/hooks` before trusting it, and again whenever its command changes.
 
 - `tox` runs only the Python checks.
 - `tox -e aislop` runs the installed CLI on files changed since `HEAD` with telemetry disabled. The check fails on a score below [85](.aislop/config.yml) or any error-severity finding.

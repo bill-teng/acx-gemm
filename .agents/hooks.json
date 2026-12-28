@@ -1,0 +1,11 @@
+{
+  "repository-checks": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../tools/stop_hook.py agy",
+        "timeout": 180
+      }
+    ]
+  }
+}
