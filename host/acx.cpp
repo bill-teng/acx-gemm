@@ -27,7 +27,7 @@ std::shared_ptr<const region> allocator::allocate(memory where, size_t size) con
   constexpr uint64_t LINE = 64;  // One DDR4 beat. GEMM needs 32-byte alignment.
   if (size == 0 || size > capacity(where)) throw std::invalid_argument("invalid buffer size");
   const uint64_t length = (size + LINE - 1) / LINE * LINE;
-  const std::lock_guard lock(pool_->mutex);
+  std::unique_lock lock(pool_->mutex);
   auto& live = pool_->live[static_cast<size_t>(where)];
   uint64_t offset = 0;
   for (const auto& [start, used] : live) {
@@ -39,6 +39,7 @@ std::shared_ptr<const region> allocator::allocate(memory where, size_t size) con
   }
   auto place = std::make_unique<const region>(where, offset, size);
   live.emplace(offset, length);
+  lock.unlock();  // If the next line runs out of memory, it calls the deleter, which locks.
   return {place.release(), [pool = pool_](const region* released) {
             const std::unique_ptr<const region> freed(released);
             const std::lock_guard lock(pool->mutex);

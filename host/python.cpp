@@ -3,20 +3,74 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
+#include <optional>
+
 #include "acx.hpp"
 #include "gemm.hpp"
-#include "software.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
 
-using release_gil = nb::call_guard<nb::gil_scoped_release>;
 using bytes_in = nb::ndarray<const uint8_t, nb::c_contig, nb::device::cpu>;
 
-using board = decltype(acx::software_board());
-using device = acx::device<board>;
-using bo = acx::bo<board>;
-using gemm = acx::gemm<board>;
+// A Python object with write, read and execute methods. Jobs use it on their own threads, so
+// each member takes the GIL.
+class driver {
+ public:
+  explicit driver(nb::object methods) : methods_(std::move(methods)) {}
+  driver(const driver&) = delete;
+  ~driver() {
+    const nb::gil_scoped_acquire gil;
+    methods_.reset();
+  }
+
+  void write(acx::memory where, uint64_t offset, std::span<const uint8_t> data) {
+    const nb::gil_scoped_acquire gil;
+    methods_.attr("write")(where, offset, nb::bytes(data.data(), data.size()));
+  }
+  void read(acx::memory where, uint64_t offset, std::span<uint8_t> data) const {
+    const nb::gil_scoped_acquire gil;
+    const auto got = nb::cast<nb::bytes>(methods_.attr("read")(where, offset, data.size()));
+    if (got.size() != data.size()) throw std::runtime_error("the driver read a wrong size");
+    std::copy_n(static_cast<const uint8_t*>(got.data()), got.size(), data.data());
+  }
+  void execute(auto commands) {
+    const nb::gil_scoped_acquire gil;
+    try {
+      methods_.attr("execute")(std::vector(commands.begin(), commands.end()));
+    } catch (const nb::python_error& error) {
+      // The run keeps its error. A Python one would refer back to the run and leak both.
+      throw std::runtime_error(error.what());
+    }
+  }
+
+ private:
+  nb::object methods_;
+};
+
+// Waits without the GIL, also when Python drops the last handle, because the job may need it.
+class run {
+ public:
+  explicit run(acx::run started) : run_(std::move(started)) {}
+  run(const run&) = default;
+  ~run() {
+    const nb::gil_scoped_release release;
+    run_.reset();
+  }
+
+  void wait() const {
+    const nb::gil_scoped_release release;
+    run_->wait();
+  }
+
+ private:
+  std::optional<acx::run> run_;
+};
+
+using device = acx::device<driver>;
+using bo = acx::bo<driver>;
+using gemm = acx::gemm<driver>;
 using command = acx::gemm_command;
 
 NB_MODULE(acx, m) {
@@ -26,12 +80,16 @@ NB_MODULE(acx, m) {
       .value("ddr4", acx::memory::ddr4)
       .value("gddr6", acx::memory::gddr6);
 
-  nb::class_<acx::run>(m, "run").def("wait", &acx::run::wait, release_gil());
+  nb::class_<run>(m, "run").def("wait", &run::wait);
 
   m.def("enumerate_devices", [] { return acx::enumerate_devices(); });
-  nb::class_<board>(m, "board");
-  m.def("software_board", &acx::software_board);
-  nb::class_<device>(m, "device").def(nb::init<board>(), "board"_a);
+  nb::class_<device>(m, "device")
+      .def(
+          "__init__",
+          [](device* self, const std::string& slot, nb::callable connect) {
+            new (self) device(slot, [&](const std::string& at) { return driver(connect(at)); });
+          },
+          "slot"_a, "connect"_a);
 
   nb::class_<bo>(m, "bo")
       .def(nb::init<const device&, size_t, acx::memory>(), "device"_a, "size"_a, "memory"_a)
@@ -55,8 +113,11 @@ NB_MODULE(acx, m) {
 
   nb::class_<gemm> kernel(m, "gemm");
   kernel.def(nb::init<device, unsigned>(), "device"_a, "engines"_a = 32)
-      .def("__call__", &gemm::operator(), "a"_a, "sa"_a, "b"_a, "sb"_a, "c"_a, "m"_a, "n"_a,
-           "k"_a);
+      .def(
+          "__call__",
+          [](const gemm& self, const bo& a, const bo& sa, const bo& b, const bo& sb, const bo& c,
+             uint32_t m, uint32_t n, uint32_t k) { return run(self(a, sa, b, sb, c, m, n, k)); },
+          "a"_a, "sa"_a, "b"_a, "sb"_a, "c"_a, "m"_a, "n"_a, "k"_a);
   nb::class_<command>(kernel, "command")
       .def(nb::init<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
                     uint64_t>(),

@@ -51,9 +51,9 @@ The C++ library in [host](host) follows the native API of [XRT](https://github.c
 ```cpp
 #include "acx.hpp"
 #include "gemm.hpp"
-#include "software.hpp"
 
-acx::device device(acx::software_board());
+std::vector<std::string> slots = acx::enumerate_devices();  // {"0000:03:00.0", ...}
+acx::device device(slots.at(0), connect);
 acx::gemm gemm(device);  // 32 engines
 acx::bo a(device, activations.size(), acx::memory::ddr4);
 acx::bo sa(device, activation_scales.size(), acx::memory::ddr4);
@@ -74,7 +74,7 @@ In Python, `write` takes any contiguous `uint8` buffer, such as a NumPy array or
 ```python
 import acx
 
-device = acx.device(acx.software_board())
+device = acx.device(acx.enumerate_devices()[0], connect)
 gemm = acx.gemm(device)
 b = acx.bo(device, weights.nbytes, acx.memory.gddr6)
 b.write(weights)
@@ -85,20 +85,21 @@ result = c.read()
 
 Buffers hold the raw bytes described in [Command and memory layout](#command-and-memory-layout). The device allocates addresses. The GEMM kernel checks each buffer's size and memory and splits the job across engines. It selects decode for a single row and prefill otherwise. `wait` throws if the job fails.
 
-These examples use `acx::software_board()`, a bit-exact software model of the card. To use a real card, list the PCIe slots that hold one and open a slot:
+This project has no card driver, so you supply `connect`. It takes the PCIe slot and returns your driver, which is any object with these methods. In Python, it can be the driver class itself.
 
-```cpp
-std::vector<std::string> slots = acx::enumerate_devices();  // {"0000:03:00.0", ...}
-acx::device device(slots.at(0), connect);
-```
+| Method | C++ arguments | Python arguments |
+|---|---|---|
+| `write` | memory, offset, span of bytes | memory, offset, bytes |
+| `read` | memory, offset, span to fill | memory, offset, size; returns the bytes |
+| `execute` | span of commands | list of commands |
 
-This project has no board driver, so you supply `connect`. It takes the slot and returns an `acx::board` with three callables: `write`, `read` and `execute`. The board is a template parameter, so these calls are static. Enumeration reads Linux sysfs and is empty on other systems. Python can list slots but only opens the software model.
+`execute` returns when every command is done and throws if one fails. It runs on the job's own thread. An exception from a Python `execute` reaches `wait` as a `RuntimeError` with the original message. In C++, the driver's type is a template parameter, so these calls are static. Enumeration reads Linux sysfs and is empty on other systems.
 
 To add a kernel, use [gemm.hpp](host/gemm.hpp) and [gemm.cpp](host/gemm.cpp) as the model:
 
 1. Define its command, a function that builds one from the operands, and a class that calls `device::start`.
-2. Add a `compute` overload for the command to [software.hpp](host/software.hpp), and accept the command in your board's `execute`.
-3. Bind the class in [python.cpp](host/python.cpp), and add its source to [CMakeLists.txt](host/CMakeLists.txt).
+2. Accept the command in your driver's `execute`.
+3. Bind the class and its command in [python.cpp](host/python.cpp), and add its source to [CMakeLists.txt](host/CMakeLists.txt).
 
 To use the library from another CMake project, add `host` with `add_subdirectory` and link the `acx` target. That build skips the Python module and the tests unless you set `ACX_PYTHON` or `ACX_TESTS`.
 
