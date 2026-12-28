@@ -6,8 +6,10 @@ Each target has a manifest in build/sim/<name>.json. Nothing here compiles HDL.
 import json
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
 from cocotb_tools.runner import get_runner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +23,12 @@ def manifest(name: str) -> dict:
     return json.loads(path.read_text())
 
 
-def run(name: str, testcase: str | None = None, **extra_env: str) -> None:
+def run(
+    name: str,
+    testcase: str | None = None,
+    plusargs: Sequence[str] = (),
+    **extra_env: str,
+) -> None:
     target = manifest(name)
     assert target["sim"] == SIM, f"{name} was built for {target['sim']}, not {SIM}"
     results = Path(target["results"])
@@ -36,6 +43,7 @@ def run(name: str, testcase: str | None = None, **extra_env: str) -> None:
         test_dir=target["rtl_dir"],
         testcase=testcase,
         test_args=trace,
+        plusargs=plusargs,
         waves=target["waves"],
         results_xml=str(results),
         extra_env={
@@ -50,3 +58,21 @@ def run(name: str, testcase: str | None = None, **extra_env: str) -> None:
 
 def test_smoke():
     run("smoke")
+
+
+def test_lane():
+    run("lane")
+
+
+def test_gemm(operator):
+    run("gemm", plusargs=operator)
+
+
+def test_clocked(operator):
+    run("clocked", plusargs=operator)
+
+
+def test_vendor(operator):
+    if not (BUILD / "sim" / "vendor.json").is_file():
+        pytest.skip("vendor lane not configured")
+    run("vendor", plusargs=operator)

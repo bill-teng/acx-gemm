@@ -1,0 +1,78 @@
+module gemm(
+    input wire clk,
+@GEMM_MLP_CLK_PORT@    input wire rst,
+    input wire start,
+    input wire decode,
+    input wire [31:0] m,
+    input wire [31:0] n,
+    input wire [31:0] k,
+    input wire [63:0] a_base,
+    input wire [63:0] b_base,
+    input wire [63:0] sa_base,
+    input wire [63:0] sb_base,
+    input wire [63:0] c_base,
+    input wire arready,
+    input wire rvalid,
+    input wire [255:0] rdata,
+    input wire [1:0] rresp,
+    input wire rlast,
+    input wire awready,
+    input wire wready,
+    input wire bvalid,
+    input wire [1:0] bresp,
+    input wire rid,
+    input wire bid,
+    output wire ready,
+    output wire done,
+    output wire error,
+    output wire arvalid,
+    output wire [63:0] araddr,
+    output wire [7:0] arlen,
+    output wire rready,
+    output wire awvalid,
+    output wire [63:0] awaddr,
+    output wire wvalid,
+    output wire [255:0] wdata,
+    output wire [31:0] wstrb,
+    output wire bready,
+@GEMM_WEIGHT_PORT@    output wire [2:0] arsize,
+    output wire [2:0] awsize,
+    output wire [1:0] arburst,
+    output wire [1:0] awburst,
+    output wire [7:0] awlen,
+    output wire wlast,
+    output wire arid,
+    output wire awid,
+    output wire arlock,
+    output wire awlock,
+    output wire [2:0] arprot,
+    output wire [2:0] awprot,
+    output wire [3:0] arcache,
+    output wire [3:0] awcache,
+    output wire [3:0] arqos,
+    output wire [3:0] awqos
+);
+  reg [4095:0] state;
+  wire [4095:0] next_state;
+  wire [23:0] result;
+  always @(posedge clk) state <= rst ? 4096'b0 : next_state;
+@GEMM_LANE_INST@
+  engine control(.state(state), .cmd({start, decode, m, n, k, a_base, b_base, sa_base, sb_base, c_base}), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
+    .result(result), @GEMM_RESULT_VALID@ .out({next_state, {ready, done, error, arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}@GEMM_OUT_EXTRA@}));
+  assign arsize = 3'd5;
+  assign awsize = 3'd5;
+  assign arburst = 2'd1;
+  assign awburst = 2'd1;
+  assign awlen = 8'd0;
+  assign wlast = 1'd1;
+  assign arid = 1'd0;
+  assign awid = 1'd0;
+  assign arlock = 1'd0;
+  assign awlock = 1'd0;
+  assign arprot = 3'd0;
+  assign awprot = 3'd0;
+  assign arcache = 4'd0;
+  assign awcache = 4'd0;
+  assign arqos = 4'd0;
+  assign awqos = 4'd0;
+endmodule
