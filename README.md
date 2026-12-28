@@ -64,7 +64,7 @@ A descriptor programs a kernel at runtime. The host writes descriptors to a queu
 | 0x30 | u64 `sb_base` | DDR4 offset of the B scales |
 | 0x38 | u64 `c_base` | DDR4 offset of C |
 
-[Command and memory layout](#command-and-memory-layout) describes the operands. `split` partitions a job into one descriptor per engine.
+[Command and memory layout](#command-and-memory-layout) describes the operands. Queue one descriptor for each whole job. The hardware divides the job across however many engines the array was built with.
 
 ```cpp
 #include <span>
@@ -73,8 +73,7 @@ A descriptor programs a kernel at runtime. The host writes descriptors to a queu
 
 const acx::gemm_descriptor job{.decode = 1, .m = 1, .n = 4096, .k = 8192,
                                .a_base = a, .b_base = b, .sa_base = sa, .sb_base = sb, .c_base = c};
-const std::vector<acx::gemm_descriptor> parts = acx::split(job, 32);
-const auto queue = std::as_bytes(std::span(parts));  // Copy these bytes to DDR4.
+const auto queue = std::as_bytes(std::span(&job, 1));  // Copy these bytes to DDR4.
 ```
 
 The tests and simulations use the same struct through the [nanobind](https://github.com/wjakob/nanobind) module `acx`.
@@ -83,7 +82,7 @@ The tests and simulations use the same struct through the [nanobind](https://git
 import acx
 
 job = acx.gemm_descriptor(1, 4096, 8192, True, a, b, sa, sb, c)
-queue = b"".join(map(bytes, job.split(32)))
+queue = bytes(job)
 ```
 
 To add a kernel, define its 64-byte descriptor in a new header with an unused `kernel` value, bind it in [python.cpp](host/python.cpp), and make the engine run it. The engine rejects every `kernel` value that it does not know. To use the headers from another CMake project, add `host` with `add_subdirectory` and link the `acx` target.
@@ -95,7 +94,7 @@ The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. 
 | Traffic | Path | Assignment |
 |---|---|---|
 | B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
-| Descriptors | DDR4 Direct Connect | One 64-byte line per job, at queue_base |
+| Descriptors | DDR4 Direct Connect | One 64-byte line per job and TC, at queue_base |
 | A activation bytes | DDR4 Direct Connect | Shared 512-bit AXI4 port |
 | A and B E8M0 scales | DDR4 Direct Connect | Separate arrays at sa_base and sb_base |
 | C packed FP24 | DDR4 Direct Connect | Assumed output location, with byte strobes |
@@ -107,7 +106,7 @@ GDDR6 holds only the B weight bytes. Everything else is in DDR4.
 
 [The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC pair arbitrates its DDR4 requests onto one internal client. [The direct adapter](dslx/core/direct.x) rotates among 16 internal clients and aligns accesses to 64-byte lines. It serves a pair of adjacent halves from one line when possible. One transaction is outstanding on the shared DDR4 interface. Repeated activation and scale reads can limit throughput. There is no cross-TC broadcast cache.
 
-Use [`split`](#descriptors) to divide a job across up to 32 active slots. Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MLP arithmetic lanes (`lane`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `direct`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
+Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MLP arithmetic lanes (`lane`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `direct`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 
@@ -154,11 +153,13 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 ## Command and memory layout
 
-In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
+In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate engine 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
-Each engine runs a queue of [descriptors](#descriptors). Raise `start` while `ready` is high, with the queue's 64-byte-aligned address on `queue_base` and the number of descriptors on `count`. The engine reads each descriptor as one two-beat burst and runs the jobs in order, then pulses `done` after the last. To spread a job over an array, point slot i at descriptor i of `split` with a `count` of 1.
+The engines of an array share one queue of [descriptors](#descriptors). Raise `start` while `ready` is high, with the queue's 64-byte-aligned address on `queue_base` and the number of descriptors on `count`. Every engine reads each descriptor as one two-beat burst and computes its own share of the job. With E engines, engine i takes rows i, i + E, i + 2E and so on. If M is less than both E and N, the engines take columns that way instead. E comes from the build and need not be a power of two.
 
-The engine stops at the first failure and pulses `done` with `error`. It rejects a zero `count`, a misaligned queue, an unknown `kernel`, a `decode` above 1, a nonzero `reserved` field, a zero dimension and a base that is not 32-byte aligned. Failed AXI responses are also errors. Results of earlier descriptors and partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [acx::split](host/gemm.hpp) partitions work across ports while preserving aligned C offsets.
+Each engine runs the queue in order but does not wait for the others between jobs, so a job must not read what another job in the queue writes. `done` rises when every engine has finished. A `gemm` used on its own needs `all_done` tied high.
+
+An engine stops at its first failure. The others finish the queue, then `done` rises with `error`. The engines reject a zero `count`, a misaligned queue, an unknown `kernel`, a `decode` above 1, a nonzero `reserved` field, a zero dimension and a base that is not 32-byte aligned. Failed AXI responses are also errors. Results of earlier descriptors and partial writes can remain after an error. Wait for `ready` before the next `start`. Allocate disjoint ranges and prevent address overflow.
 
 | Base | Storage order | Stride in bytes |
 |---|---|---|
@@ -180,7 +181,7 @@ python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 
 
 After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
 
-The port sweep uses independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. It measures completed descriptor groups. It does not reconstruct one shared matrix across ports. [The analytical sweep](bench/sweep.py) varies lane count, port count, reuse, depth and outstanding requests. Its optimistic bounds assume a 200 MHz clock, 16 cycles of memory latency and four BFP8 products per MLP. Only port count and pipeline depth are build parameters. Other candidates are estimates. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
+The port simulation gives each port its own memory bank. The ports divide each job themselves and write one shared C, which is checked in full. [The analytical sweep](bench/sweep.py) varies lane count, port count, reuse, depth and outstanding requests. Its optimistic bounds assume a 200 MHz clock, 16 cycles of memory latency and four BFP8 products per MLP. Only port count and pipeline depth are build parameters. Other candidates are estimates. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 
 ## Vendor validation
 

@@ -6,12 +6,12 @@ module gemm_array #(
   input wire clk,
   input wire mlp_clk,
   input wire rst,
-  input wire [NUM_TC-1:0] start,
-  input wire [NUM_TC*64-1:0] queue_base,
-  input wire [NUM_TC*32-1:0] count,
-  output wire [NUM_TC-1:0] ready,
-  output wire [NUM_TC-1:0] done,
-  output wire [NUM_TC-1:0] error,
+  input wire start,
+  input wire [63:0] queue_base,
+  input wire [31:0] count,
+  output wire ready,
+  output wire done,
+  output wire error,
   input wire [NAPS-1:0] arready,
   input wire [NAPS-1:0] rvalid,
   input wire [NAPS*256-1:0] rdata,
@@ -120,6 +120,10 @@ module gemm_array #(
   assign dc_arqos = 4'd0;
   assign dc_awqos = 4'd0;
   assign dc_arlen = 8'd0;
+  wire [NUM_TC-1:0] engine_ready, engine_done, engine_error;
+  assign ready = &engine_ready;
+  assign done = &engine_done;
+  assign error = done && |engine_error;
   wire [6863:0] requests;
   wire [4255:0] replies;
   reg [627:0] dc_state;
@@ -138,19 +142,20 @@ module gemm_array #(
     wire [428:0] q0;
     wire [265:0] p0;
     wire w0;
-    gemm tc0(
+    gemm #(.INDEX(2*i+0), .ENGINES(NUM_TC)) tc0(
       .clk(clk),
       .mlp_clk(mlp_clk),
       .rst(rst),
       .rid(1'b0),
       .bid(1'b0),
       .weight(w0),
-      .start(start[(2*i+0)*1 +: 1]),
-      .queue_base(queue_base[(2*i+0)*64 +: 64]),
-      .count(count[(2*i+0)*32 +: 32]),
-      .ready(ready[(2*i+0)*1 +: 1]),
-      .done(done[(2*i+0)*1 +: 1]),
-      .error(error[(2*i+0)*1 +: 1]),
+      .start(start),
+      .queue_base(queue_base),
+      .count(count),
+      .all_done(done),
+      .ready(engine_ready[2*i+0]),
+      .done(engine_done[2*i+0]),
+      .error(engine_error[2*i+0]),
       .arsize(),
       .awsize(),
       .arburst(),
@@ -195,19 +200,20 @@ module gemm_array #(
     wire [428:0] g2_out;
     wire [428:0] g3_out;
     if (2*i+1 < NUM_TC) begin: has_tc1
-      gemm tc1(
+      gemm #(.INDEX(2*i+1), .ENGINES(NUM_TC)) tc1(
         .clk(clk),
         .mlp_clk(mlp_clk),
         .rst(rst),
         .rid(1'b0),
         .bid(1'b0),
         .weight(w1),
-        .start(start[(2*i+1)*1 +: 1]),
-        .queue_base(queue_base[(2*i+1)*64 +: 64]),
-        .count(count[(2*i+1)*32 +: 32]),
-        .ready(ready[(2*i+1)*1 +: 1]),
-        .done(done[(2*i+1)*1 +: 1]),
-        .error(error[(2*i+1)*1 +: 1]),
+        .start(start),
+        .queue_base(queue_base),
+        .count(count),
+        .all_done(done),
+        .ready(engine_ready[2*i+1]),
+        .done(engine_done[2*i+1]),
+        .error(engine_error[2*i+1]),
         .arsize(),
         .awsize(),
         .arburst(),
