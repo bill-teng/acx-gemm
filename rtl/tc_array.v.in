@@ -129,7 +129,7 @@ module gemm_array #(
   reg [627:0] dc_state;
   wire [627:0] dc_next;
   always @(posedge clk) dc_state <= rst ? 628'b0 : dc_next;
-  direct controller(.s(dc_state), .requests(requests), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
+  ddr4_arbiter arbiter(.s(dc_state), .requests(requests), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
     .out({dc_next, replies, {dc_arvalid, dc_araddr, dc_rready, dc_awvalid, dc_awaddr, dc_wvalid, dc_wdata, dc_wstrb, dc_bready}}));
   genvar i;
   generate for(i=PAIRS;i<16;i=i+1) begin: unused_pair

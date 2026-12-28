@@ -1,9 +1,9 @@
 # Launch in a fresh ACE batch process. See UG070 v10.2, page 236.
 set root [file dirname [file normalize [info script]]]
-set names {lane.sv engine.sv gemm.sv array.sv}
+set names {mac.sv engine.sv gemm.sv array.sv}
 # Only the tensor-core export has the two router modules, and it needs both.
-if {[file exists [file join $root fabric.sv]] || [file exists [file join $root direct.sv]]} {
-    lappend names fabric.sv direct.sv
+if {[file exists [file join $root fabric.sv]] || [file exists [file join $root ddr4_arbiter.sv]]} {
+    lappend names fabric.sv ddr4_arbiter.sv
 }
 set rtl {}
 foreach name $names {

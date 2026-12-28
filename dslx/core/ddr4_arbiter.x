@@ -60,7 +60,7 @@ fn find_client(requests: MasterOut[16], start: u4) -> (bool, u4, MasterOut) {
     }((false, start, zero!<MasterOut>()))
 }
 
-pub fn direct(
+pub fn ddr4_arbiter(
     s: DCState, requests: MasterOut[16], dc: DcIn,
 ) -> (DCState, MasterIn[16], DcOut) {
     let (found, next_c, next_q) = find_client(requests, s.client);

@@ -213,7 +213,7 @@ async def tc_array(d):
     d.clk.value = 0
     if hasattr(d, "mlp_clk"):
         d.mlp_clk.value = 0
-    # Drive every queue input so no X reaches engine, fabric or direct.
+    # Drive every queue input so no X reaches engine, fabric or ddr4_arbiter.
     d.queue_base.value = d.count.value = 0
     d.rst.value = 1
     await tick(d)

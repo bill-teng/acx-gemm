@@ -52,7 +52,7 @@ const COMMON = u3:3;
 const FIRST = u3:4;
 const SECOND = u3:5;
 
-// First 5 fields (552 bits) are sliced directly by gemm.v to drive lane.
+// First 5 fields (552 bits) are sliced directly by gemm.v to drive mac.
 // Padded to 4096 bits to match gemm.v.in's state register.
 pub struct State {
     a: Beat, b: Beat, sa: u8, sb: u8, acc: u24,
@@ -212,27 +212,27 @@ fn read_is_weight(s: State) -> bool {
     else { s.stream == COMMON }
 }
 
-fn write_lane(s: State, slot: Slot) -> (u64, Beat, u32, bool) {
+fn write_beat(s: State, slot: Slot) -> (u64, Beat, u32, bool) {
     let offset = c_offset(s, slot);
-    let lane = (offset & u64:31) as u32;
+    let first_byte = (offset & u64:31) as u32;
     let value = if s.write_second { s.sum1 } else { s.sum0 };
     if !s.split {
-        let shift = lane << u32:3;
+        let shift = first_byte << u32:3;
         let data = (value as Beat) << shift;
-        let strb = match lane {
+        let strb = match first_byte {
             u32:30 => u32:0x3 << u32:30,
             u32:31 => u32:0x1 << u32:31,
-            _ => u32:0x7 << lane,
+            _ => u32:0x7 << first_byte,
         };
-        (offset & !u64:31, data, strb, lane >= u32:30)
-    } else if lane == u32:30 {
+        (offset & !u64:31, data, strb, first_byte >= u32:30)
+    } else if first_byte == u32:30 {
         ((offset & !u64:31) + u64:32, (value >> u24:16) as Beat, u32:0x1, false)
     } else {
         ((offset & !u64:31) + u64:32, (value >> u24:8) as Beat, u32:0x3, false)
     }
 }
 
-fn load_lane(s: State, common: Beat, unique: Beat, second: bool) -> State {
+fn load_mac(s: State, common: Beat, unique: Beat, second: bool) -> State {
     let sb = (s.block & u32:31) as u5;
     let cs = scale_byte(s.common_scale, sb);
     let us = scale_byte(if second { s.second_scale } else { s.first_scale }, sb);
@@ -247,7 +247,7 @@ fn load_lane(s: State, common: Beat, unique: Beat, second: bool) -> State {
     }
 }
 
-fn retire_lane(s: State, result: u24) -> State {
+fn retire_mac(s: State, result: u24) -> State {
     State {
         sum0: if s.pending_second { s.sum0 } else { result },
         sum1: if s.pending_second { result } else { s.sum1 },
@@ -296,7 +296,7 @@ fn after_beat(s: State, slot: Slot) -> State {
 }
 
 fn after_write<TC: bool>(s: State, slot: Slot) -> State {
-    let (_, _, _, needs_split) = write_lane(s, slot);
+    let (_, _, _, needs_split) = write_beat(s, slot);
     if needs_split {
         State { phase: WRITE, split: true, aw_done: false, w_done: false, ..s }
     } else if !s.write_second && has_second(s, slot) {
@@ -339,14 +339,14 @@ fn step<CLOCKED: bool, TC: bool>(
     s: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
     result_valid: bool,
 ) -> (State, Status, MasterOut, bool, bool) {
-    let lane_done = s.pending && (!CLOCKED || result_valid);
-    let st0 = if lane_done { retire_lane(s, result) } else { s };
+    let mac_done = s.pending && (!CLOCKED || result_valid);
+    let st0 = if mac_done { retire_mac(s, result) } else { s };
     let launch = CLOCKED && st0.pending && !st0.submitted;
     let st1 = if launch { State { submitted: true, ..st0 } } else { st0 };
 
-    let (w_addr, w_data, w_strb, _) = write_lane(st1, slot);
-    let need_lane_free = st1.phase == RECEIVE && (st1.stream == FIRST || st1.stream == SECOND);
-    let rready = (st1.phase == RECEIVE && (!need_lane_free || !st1.pending)) ||
+    let (w_addr, w_data, w_strb, _) = write_beat(st1, slot);
+    let need_mac_free = st1.phase == RECEIVE && (st1.stream == FIRST || st1.stream == SECOND);
+    let rready = (st1.phase == RECEIVE && (!need_mac_free || !st1.pending)) ||
                  st1.phase == DRAIN || st1.phase == LOAD;
     let fetching = st1.phase == FETCH;
     let arvalid = st1.phase == REQUEST || fetching;
@@ -354,7 +354,7 @@ fn step<CLOCKED: bool, TC: bool>(
     let wvalid = st1.phase == WRITE && !st1.w_done;
     let bready = st1.phase == RESPONSE;
 
-    // A read can fail while the lane is busy. Its late result must not reach the next command.
+    // A read can fail while the MAC is busy. Its late result must not reach the next command.
     let failed = st1.phase == ERROR && !st1.pending;
 
     let status = Status {
@@ -426,11 +426,11 @@ fn step<CLOCKED: bool, TC: bool>(
                         },
                         FIRST => {
                             let common = if st1.beat1 { st1.common1 } else { st1.common0 };
-                            after_beat(load_lane(st1, common, bus.rdata, false), slot)
+                            after_beat(load_mac(st1, common, bus.rdata, false), slot)
                         },
                         _ => {
                             let common = if st1.beat1 { st1.common1 } else { st1.common0 };
-                            after_beat(load_lane(st1, common, bus.rdata, true), slot)
+                            after_beat(load_mac(st1, common, bus.rdata, true), slot)
                         },
                     }
                 }
@@ -482,7 +482,7 @@ pub fn tc_engine(
 const ALONE = Slot { index: u32:0, engines: u32:1 };
 
 #[test]
-fn test_error_waits_for_pending_lane() {
+fn test_error_waits_for_pending_mac() {
     let busy = State { phase: ERROR, pending: true, submitted: true, ..zero!<State>() };
     let (waiting, status, _, _) = scheduled(busy, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0, false);
     assert_eq((waiting.phase, waiting.pending), (ERROR, true));
@@ -599,7 +599,7 @@ fn share(m: u32, n: u32, decode: bool, slot: Slot) -> (u32, u64) {
         if s.phase == DONE {
             (s, words, sum)
         } else {
-            let (_, _, _, crosses) = write_lane(s, slot);
+            let (_, _, _, crosses) = write_beat(s, slot);
             let (words, sum) =
                 if crosses { (words, sum) } else { (words + u32:1, sum + c_offset(s, slot)) };
             (after_write<true>(s, slot), words, sum)

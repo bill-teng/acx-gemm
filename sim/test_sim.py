@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from cocotb_tools.runner import get_runner
 
-DEFAULT_LANE_STAGES = "4"
+DEFAULT_MAC_STAGES = "4"
 DEFAULT_NUM_TC = "32"
 
 
@@ -39,17 +39,17 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
 
 
 def cycle_limits(build: Path) -> list[str]:
-    """Turn on the cycle limits, which were measured with the default lane depth."""
-    stages = (build / "clocked" / "lane.stages").read_text().strip()
-    return ["+cycle_limits"] if stages == DEFAULT_LANE_STAGES else []
+    """Turn on the cycle limits, which were measured with the default MAC depth."""
+    stages = (build / "clocked" / "mac.stages").read_text().strip()
+    return ["+cycle_limits"] if stages == DEFAULT_MAC_STAGES else []
 
 
 def test_smoke(build):
     run(build, "smoke")
 
 
-def test_lane(build):
-    run(build, "lane")
+def test_mac(build):
+    run(build, "mac")
 
 
 def test_gemm(build, operator):
@@ -72,5 +72,5 @@ def test_tc(build):
 
 def test_vendor(build, operator):
     if not (build / "sim" / "vendor.json").is_file():
-        pytest.skip("vendor lane not configured")
+        pytest.skip("vendor MAC not configured")
     run(build, "vendor", plusargs=operator)
