@@ -2,6 +2,30 @@
 
 This project computes C = A × B with MXINT8 inputs and packed FP24 outputs. A single generated design accepts runtime M, N, K and prefill or decode commands. The release includes RTL simulation and an AC7t1500 synthesis handoff. Physical MLP mapping, board bandwidth, and timing remain unverified.
 
+## Run the Python checks
+
+From the repository root, run all Python checks with the project environment activated.
+
+```sh
+tox
+```
+
+Tox runs Ruff lint and formatting checks, then runs pytest when the `tests/` directory exists. It continues after failures and exits nonzero if any check fails.
+
+### One-time setup
+
+Skip the first command if you already have a Python 3.12 environment in `.venv`.
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python --group check
+source .venv/bin/activate
+```
+
+The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
+
+Review [the Codex Stop hook](.codex/hooks.json) in `/hooks` before trusting it. It runs tox from the repository root and requests another correction pass on every failure.
+
 ## TC32 memory topology
 
 The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS dot lane with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
@@ -27,7 +51,7 @@ Use Python 3.12, uv, a C++ compiler, GNU Make, and Verilator. On the tested Appl
 ```sh
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-uv pip install -r requirements.lock
+uv pip install --group check --group sim
 cmake --preset sim
 cmake --build --preset sim
 ctest --preset sim
@@ -35,7 +59,7 @@ python bench/report.py build
 python -m bench.sweep > build/bounds.csv
 ```
 
-The lock records the tested Mac packages. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. For an offline build supply `-DXLS_BIN=/absolute/tool/directory` with ir_converter_main, opt_main, codegen_main and dslx_interpreter_main. The project does not require a Bazel source build.
+[pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. For an offline build supply `-DXLS_BIN=/absolute/tool/directory` with ir_converter_main, opt_main, codegen_main and dslx_interpreter_main. The project does not require a Bazel source build.
 
 The build emits plain Verilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [lane.x](dslx/math/lane.x) and [engine.x](dslx/core/engine.x).
 
