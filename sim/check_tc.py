@@ -2,6 +2,7 @@
 
 import random
 
+import acx
 import cocotb
 import torch
 from check_gemm import assert_fp24_equal, check_cycles, expected, inputs, tick
@@ -15,13 +16,13 @@ DC_BYTES = 1 << DC_SIZE
 READ_STALL = 0.2
 WRITE_STALL = 0.35
 RESPONSE_STALL = 0.15
-# Beats each core reads per request, by decode mode. DDR4 serves a, sa and sb.
+# Beats each core reads per request, by decode mode. GDDR6 serves b, and DDR4 the rest.
 CORE_BEATS = {
-    False: {"a": 36, "sa": 9, "sb": 3, "b": 24},
-    True: {"a": 8, "sa": 1, "sb": 4, "b": 16},
+    False: {"queue": 1, "a": 36, "sa": 9, "sb": 3, "b": 24},
+    True: {"queue": 1, "a": 8, "sa": 1, "sb": 4, "b": 16},
 }
 # Limits for 32 cores. Memory always stalls at random here, so they leave about 10%.
-CYCLE_LIMITS = {False: 11200, True: 3000}
+CYCLE_LIMITS = {False: 11200, True: 3300}
 
 
 def pack(items, width):
@@ -40,7 +41,7 @@ async def run(d, decode, k, seed):
     a, sa = inputs(m, k, gen)
     b, sb = inputs(CORES * n, k, gen)
     addr_a, addr_sa, addr_sb, addr_c = 0x100020, 0x200000, 0x300000, 0x400000
-    addr_b = 0x100000000
+    addr_queue, addr_b = 0x80000, 0x100000000
     stride = (3 * m * n + 31) // 32 * 32
     bases = {
         "a_base": [addr_a] * CORES,
@@ -49,13 +50,14 @@ async def run(d, decode, k, seed):
         "sb_base": [addr_sb + i * len(sb) // CORES for i in range(CORES)],
         "c_base": [addr_c + i * stride for i in range(CORES)],
     }
-    for name, items in bases.items():
-        getattr(d, name).value = pack(items, 64)
-    d.m.value = pack([m] * CORES, 32)
-    d.n.value = pack([n] * CORES, 32)
-    d.k.value = pack([k] * CORES, 32)
+    # Each core runs one descriptor.
+    queue = b"".join(
+        bytes(acx.gemm_descriptor(m, n, k, decode, **dict(zip(bases, core))))
+        for core in zip(*bases.values())
+    )
+    d.queue_base.value = pack([addr_queue + i * DC_BYTES for i in range(CORES)], 64)
+    d.count.value = pack([1] * CORES, 32)
     mask = (1 << CORES) - 1
-    d.decode.value = mask if decode else 0
     d.start.value = mask
     assert int(d.ready.value) == mask
     await tick(d)
@@ -65,10 +67,15 @@ async def run(d, decode, k, seed):
     aw = wd = None
     response = False
     touched = [0] * NAPS
-    counts = {"a": 0, "sa": 0, "sb": 0, "b": 0}
+    counts = {"queue": 0, "a": 0, "sa": 0, "sb": 0, "b": 0}
     done = early = parallel = 0
     memory = {}
-    ddr = [("a", addr_a, a), ("sa", addr_sa, sa), ("sb", addr_sb, sb)]
+    ddr = [
+        ("queue", addr_queue, queue),
+        ("a", addr_a, a),
+        ("sa", addr_sa, sa),
+        ("sb", addr_sb, sb),
+    ]
     for cycle in range(50000):
         ar = rng.getrandbits(NAPS)
         d.arready.value = ar
@@ -234,27 +241,16 @@ async def tc_array(d):
     d.clk.value = 0
     if hasattr(d, "mlp_clk"):
         d.mlp_clk.value = 0
-    # Drive every descriptor input so no X reaches engine, fabric or direct.
-    for pin in (
-        "m",
-        "n",
-        "k",
-        "a_base",
-        "b_base",
-        "sa_base",
-        "sb_base",
-        "c_base",
-        "decode",
-    ):
-        getattr(d, pin).value = 0
+    # Drive every queue input so no X reaches engine, fabric or direct.
+    d.queue_base.value = d.count.value = 0
     d.rst.value = 1
     await tick(d)
     d.rst.value = 0
     await tick(d)
     # A nonrepresentable direct address must never wrap into another tensor.
     d.start.value = 1
-    d.a_base.value = 1 << 40
-    d.m.value = d.n.value = d.k.value = 32
+    d.queue_base.value = 1 << 40
+    d.count.value = 1
     await tick(d)
     assert int(d.error.value) == 1 and not int(d.dc_arvalid.value)
     d.start.value = 0

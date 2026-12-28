@@ -2,6 +2,7 @@
 
 import random
 
+import acx
 import cocotb
 import cocotb.triggers
 import torch
@@ -12,6 +13,10 @@ from reference import gemm, quantize
 AXI_SIZE = 5
 BEAT_BYTES = 1 << AXI_SIZE
 BURST_BOUNDARY = 4096
+# The queue starts at QUEUE and the operands at OPERANDS.
+DESCRIPTOR_BYTES = 64
+QUEUE = 64
+OPERANDS = 4064
 STALL_PROBABILITY = 0.35
 STALL_SLOWDOWN = 1.4
 FP24_BYTES = 3
@@ -77,7 +82,9 @@ def shapes(m: int) -> dict[str, tuple[int, int, int]]:
 
 
 def traffic(rows: int, cols: int, n: int, k: int, decode: bool) -> tuple[int, int]:
-    """Bytes on the read and write buses when a request computes rows x cols outputs.
+    """Bytes on the read and write buses when a job computes rows x cols outputs.
+
+    This leaves out its descriptor.
 
     Decode shares each row of A across a tile of columns. Prefill shares each
     column of B across a tile of rows.
@@ -166,7 +173,12 @@ async def tick(d):
     await Timer(1, unit="ns")
 
 
-async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
+async def execute(d, size, decode, stalls, fault="", seed=815, sample=False, parts=1):
+    """Queue a job as `parts` descriptors, serve the engine's memory and check C.
+
+    A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
+    a zeroed "descriptor" after the job.
+    """
     m, n, k = size
     rng = random.Random(seed)
     gen = torch.Generator().manual_seed(seed)
@@ -176,10 +188,11 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
     )
     a, sa = inputs(rows, k, gen)
     b, sb = inputs(cols, k, gen)
-    address = 4064
+    address = OPERANDS
     regions = []
+    bases = []
     for name, data in zip(("a", "b", "sa", "sb"), (a, b, sa, sb)):
-        getattr(d, name + "_base").value = address
+        bases.append(address)
         regions.append((address, data))
         address += (
             len(data)
@@ -188,9 +201,16 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         )
     base = address
     memory = bytearray([0xA5]) * (3 * rows * cols + 32)
-    d.c_base.value = base
-    d.m.value, d.n.value, d.k.value = m, n, k
-    d.decode.value = decode
+    job = acx.gemm_descriptor(m, n, k, decode, *bases, base)
+    jobs = job.split(parts)
+    assert len(jobs) == parts
+    queue = b"".join(map(bytes, jobs))
+    if fault == "descriptor":
+        queue += bytes(DESCRIPTOR_BYTES)
+    assert QUEUE + len(queue) <= OPERANDS
+    regions.append((QUEUE, queue))
+    d.queue_base.value = QUEUE
+    d.count.value = len(queue) // DESCRIPTOR_BYTES
     assert d.ready.value
     d.start.value = 1
     await tick(d)
@@ -212,7 +232,8 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         sending = sending or (bool(reads) and allow())
         d.rvalid.value = sending
         d.rlast.value = len(reads) == 1
-        d.rresp.value = 2 if fault == "read" else 0
+        source = "fetch" if reads and reads[0] < OPERANDS else "read"
+        d.rresp.value = 2 if fault == source else 0
         if sending:
             addr = reads[0]
             data = next(
@@ -293,7 +314,7 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
             break
     else:
         raise AssertionError(f"timeout {size} decode={decode}")
-    if fault:
+    if fault in ("fetch", "read", "write"):
         return
     assert all(writes) and memory[-32:] == bytes([0xA5]) * 32
     got_words = [
@@ -301,7 +322,11 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         for idx in range(rows * cols)
     ]
     assert_fp24_equal(got_words, expected(a, b, sa, sb, rows, cols, k))
-    got_traffic, want_traffic = (rd_bytes, wr_bytes), traffic(rows, cols, n, k, decode)
+    reads, writes = zip(
+        *(traffic(min(j.m, rows), min(j.n, cols), n, k, decode) for j in jobs)
+    )
+    got_traffic = rd_bytes, wr_bytes
+    want_traffic = len(queue) + sum(reads), sum(writes)
     assert got_traffic == want_traffic, (
         f"read and write bytes {got_traffic}, expected {want_traffic}"
     )
@@ -373,18 +398,7 @@ async def reset(d):
     d.clk.value = 0
     if hasattr(d, "mlp_clk"):
         d.mlp_clk.value = 0
-    for pin in (
-        "m",
-        "n",
-        "k",
-        "a_base",
-        "b_base",
-        "sa_base",
-        "sb_base",
-        "c_base",
-        "decode",
-    ):
-        getattr(d, pin).value = 0
+    d.queue_base.value = d.count.value = 0
     d.rst.value = 1
     await tick(d)
     d.rst.value = 0
@@ -396,11 +410,11 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
     selected = cocotb.plusargs.get("op")
     if not selected:
         return {
-            "tail": ((3, 11, 97), False, 1050),
-            "scale_boundary": ((1, 3, 1057), True, 645),
-            "state_read_prefill": (shapes(2)["linear.state_read"], False, 7969),
-            "state_read_decode": (shapes(1)["linear.state_read"], True, 3859),
-            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 25045),
+            "tail": ((3, 11, 97), False, 1053),
+            "scale_boundary": ((1, 3, 1057), True, 648),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, 7972),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, 3862),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 25048),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {
@@ -426,7 +440,7 @@ OP_SELECTED = "op" in cocotb.plusargs
 async def sequence_without_reset(d):
     """Rejected and failed requests leave nothing behind for the ones that follow."""
     await reset(d)
-    # The descriptor pins are still zero, so this must not reach the bus.
+    # The count is still zero, so this must not reach the bus.
     d.start.value = 1
     await tick(d)
     assert (
@@ -434,12 +448,21 @@ async def sequence_without_reset(d):
     )
     d.start.value = 0
     await tick(d)
-    for fault in ("read", "write"):
+    for fault in ("fetch", "read", "write", "descriptor"):
         await execute(d, (1, 1, 32), True, True, fault)
     for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
         size, decode, _ = FULL_CASES[case]
         for stalls in (False, True):
             await execute(d, size, decode, stalls, seed=seed)
+
+
+@cocotb.test(skip=OP_SELECTED)
+@cocotb.parametrize(decode=[False, True], stalls=[False, True])
+async def split_queue(d, decode, stalls):
+    """One engine computes the same C from a split job as from a whole one."""
+    await reset(d)
+    size = (1, 96, 65) if decode else (5, 32, 33)
+    await execute(d, size, decode, stalls, parts=3)
 
 
 @cocotb.test()

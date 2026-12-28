@@ -8,12 +8,12 @@ from check_gemm import Port, check_cycles, execute, reset, shapes
 
 # Cycles without stalls until the slowest port finishes, by decode mode and port count.
 CYCLE_LIMITS = {
-    (False, 1): 15805,
-    (False, 2): 7969,
-    (False, 4): 4369,
-    (True, 1): 3859,
-    (True, 2): 1931,
-    (True, 4): 967,
+    (False, 1): 15808,
+    (False, 2): 7972,
+    (False, 4): 4372,
+    (True, 1): 3862,
+    (True, 2): 1934,
+    (True, 4): 970,
 }
 
 
@@ -61,7 +61,7 @@ async def port_scaling(d, decode, ports, stalls):
         cocotb.pass_test(f"built with {len(d.start)} ports")
     await start(d)
     size = shapes(1 if decode else 4)["linear.state_read"]
-    parts = acx.gemm.command(*size).split(ports)
+    parts = acx.gemm_descriptor(*size, decode).split(ports)
     requests = [((part.m, part.n, part.k), decode) for part in parts]
     assert len(requests) == ports
     cycles = await run_ports(d, {}, requests, stalls)
