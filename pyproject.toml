@@ -38,6 +38,12 @@ commands = [
     ["sh", "-c", "test ! -d tests || exec .venv/bin/python -B -m pytest tests"],
 ]
 
+[tool.tox.env.aislop]
+package = "skip"
+allowlist_externals = ["aislop"]
+set_env = { AISLOP_NO_TELEMETRY = "1" }
+commands = [["aislop", "ci", "--changes", "--human"]]
+
 [tool.ruff]
 target-version = "py312"
 extend-exclude = ["build", "build-*"]

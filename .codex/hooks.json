@@ -11,7 +11,7 @@
           },
           {
             "type": "command",
-            "command": "AISLOP_NO_TELEMETRY=1 aislop ci --changes --human >&2 || exit 2",
+            "command": ".venv/bin/tox -q -e aislop >&2 || exit 2",
             "timeout": 180,
             "statusMessage": "Checking changed files with aislop"
           }

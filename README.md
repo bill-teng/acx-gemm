@@ -32,9 +32,12 @@ Install [aislop](https://github.com/scanaislop/aislop) once with Node.js 20 or n
 npm install -g aislop@0.25.1
 ```
 
-Review [both Stop commands](.codex/hooks.json) in `/hooks` before trusting them. Tox runs the Python checks. Aislop checks files changed since `HEAD` with telemetry disabled. It fails on a score below [85](.aislop/config.yml) or any error-severity finding. Either command requests another correction pass on failure.
+Review [both Stop commands](.codex/hooks.json) in `/hooks` before trusting them. Each runs a separate tox environment and requests another correction pass on failure.
 
-To reproduce the second check from the repository root, run `AISLOP_NO_TELEMETRY=1 aislop ci --changes --human`.
+- `tox` runs only the Python checks.
+- `tox -e aislop` runs the installed CLI on files changed since `HEAD` with telemetry disabled. The check fails on a score below [85](.aislop/config.yml) or any error-severity finding.
+
+To run both checks from the repository root without activating the environment, use `.venv/bin/tox -e check,aislop`.
 
 ## TC32 memory topology
 
