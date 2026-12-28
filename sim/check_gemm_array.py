@@ -1,11 +1,10 @@
 """Run several AXI masters at once, then check how the port count scales."""
 
+import acx
 import cocotb
 import cocotb.clock
 import cocotb.triggers
 from check_gemm import Port, check_cycles, execute, reset, shapes
-
-from model.dispatch import Command
 
 # Cycles without stalls until the slowest port finishes, by decode mode and port count.
 CYCLE_LIMITS = {
@@ -62,8 +61,8 @@ async def port_scaling(d, decode, ports, stalls):
         cocotb.pass_test(f"built with {len(d.start)} ports")
     await start(d)
     size = shapes(1 if decode else 4)["linear.state_read"]
-    command = Command(*size, decode, 0, 2**32, 2**40, 2**44, 2**48)
-    requests = [((part.m, part.n, part.k), decode) for part in command.split(ports)]
+    parts = acx.gemm.command(*size).split(ports)
+    requests = [((part.m, part.n, part.k), decode) for part in parts]
     assert len(requests) == ports
     cycles = await run_ports(d, {}, requests, stalls)
     check_cycles(cycles, CYCLE_LIMITS[decode, ports], stalls)

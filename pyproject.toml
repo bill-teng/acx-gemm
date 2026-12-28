@@ -7,6 +7,9 @@ dependencies = []
 [dependency-groups]
 lint = ["ruff==0.17.8"]
 test = [
+    "cmake==4.5.2",
+    "nanobind==3.1.0",
+    "ninja==1.13.2",
     "numpy==2.5.5",
     "pytest==9.2.0",
     "torch==2.15.0",
@@ -36,4 +39,5 @@ extend-select = ["PLR2004", "S602", "TID251"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["build/host"]
 addopts = "-q -p no:cacheprovider"
