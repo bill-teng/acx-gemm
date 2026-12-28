@@ -170,6 +170,12 @@ def test_rejects_invalid_arguments():
     for engines in (0, 33):
         with pytest.raises(ValueError, match="engines"):
             acx.gemm(device, engines)
+    for command, engines in [
+        (acx.gemm.command(1, 32, 32), 0),
+        (acx.gemm.command(2, 0, 32), 4),
+    ]:
+        with pytest.raises(ValueError, match="must be positive"):
+            command.split(engines)
     with pytest.raises(ValueError, match="size"):
         acx.bo(device, 0, DDR4)
     buffer = acx.bo(device, 32, DDR4)

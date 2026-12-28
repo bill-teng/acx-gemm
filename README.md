@@ -51,8 +51,9 @@ The C++ library in [host](host) follows the native API of [XRT](https://github.c
 ```cpp
 #include "acx.hpp"
 #include "gemm.hpp"
+#include "software.hpp"
 
-acx::device device;
+acx::device device(acx::software_board());
 acx::gemm gemm(device);  // 32 engines
 acx::bo a(device, activations.size(), acx::memory::ddr4);
 acx::bo sa(device, activation_scales.size(), acx::memory::ddr4);
@@ -84,13 +85,13 @@ result = c.read()
 
 Buffers hold the raw bytes described in [Command and memory layout](#command-and-memory-layout). The device allocates addresses. The GEMM kernel checks each buffer's size and memory and splits the job across engines. It selects decode for a single row and prefill otherwise. `wait` throws if the job fails.
 
-The default device is a bit-exact software model, because this project has no board driver. To run on a card, implement `acx::shell` from [host/shell.hpp](host/shell.hpp) over the driver and pass it to the C++ `device` constructor.
+`acx::software_board()` is a bit-exact software model of the card. Python always uses it, because this project has no board driver. To run on a card from C++, pass the `device` constructor an `acx::board` with three callables: `write`, `read` and `execute`. The board is a template parameter, so these calls are static.
 
 To add a kernel, use [gemm.hpp](host/gemm.hpp) and [gemm.cpp](host/gemm.cpp) as the model:
 
-1. Write a class that holds a `device`, checks its arguments, and calls `device::start`.
-2. Add an `execute` overload for its command to `acx::shell`, and implement it in [software.cpp](host/software.cpp).
-3. Bind the class in [python.cpp](host/python.cpp).
+1. Define its command, a function that builds one from the operands, and a class that calls `device::start`.
+2. Add a `compute` overload for the command to [software.hpp](host/software.hpp), and accept the command in your board's `execute`.
+3. Bind the class in [python.cpp](host/python.cpp), and add its source to [CMakeLists.txt](host/CMakeLists.txt).
 
 To use the library from another CMake project, add `host` with `add_subdirectory` and link the `acx` target. That build skips the Python module and the tests unless you set `ACX_PYTHON` or `ACX_TESTS`.
 
@@ -159,7 +160,7 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake --preset sim -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
-Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [gemm::command::split](host/gemm.cpp) partitions work across ports while preserving aligned C offsets.
+Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [acx::split](host/gemm.cpp) partitions work across ports while preserving aligned C offsets.
 
 | Base | Storage order | Stride in bytes |
 |---|---|---|
