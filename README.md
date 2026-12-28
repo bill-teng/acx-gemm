@@ -24,7 +24,17 @@ source .venv/bin/activate
 
 The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
 
-Review [the Codex Stop hook](.codex/hooks.json) in `/hooks` before trusting it. It runs tox from the repository root and requests another correction pass on every failure.
+### Codex Stop hooks
+
+Install [aislop](https://github.com/scanaislop/aislop) once with Node.js 20 or newer. Make sure `aislop` is on the PATH used by Codex.
+
+```sh
+npm install -g aislop@0.25.1
+```
+
+Review [both Stop commands](.codex/hooks.json) in `/hooks` before trusting them. Tox runs the Python checks. Aislop checks files changed since `HEAD` with telemetry disabled. It fails on a score below [85](.aislop/config.yml) or any error-severity finding. Either command requests another correction pass on failure.
+
+To reproduce the second check from the repository root, run `AISLOP_NO_TELEMETRY=1 aislop ci --changes --human`.
 
 ## TC32 memory topology
 
