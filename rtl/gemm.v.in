@@ -77,21 +77,21 @@
       req_mlp_d2 <= req_mlp_d1;
     end
   end
-  wire lane_in_valid = req_mlp_d1 ^ req_mlp_d2;
-  wire lane_out_valid;
-  wire [23:0] lane_out;
-  lane arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(lane_in_valid), .out_valid(lane_out_valid),
+  wire mac_in_valid = req_mlp_d1 ^ req_mlp_d2;
+  wire mac_out_valid;
+  wire [23:0] mac_out;
+  mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
     .a(state[4095:3840]), .b(state[3839:3584]), .sa(state[3583:3576]), .sb(state[3575:3568]),
-    .acc(state[3567:3544]), .out(lane_out));
+    .acc(state[3567:3544]), .out(mac_out));
   reg resp_toggle;
   reg [23:0] resp_data;
   always @(posedge mlp_clk) begin
     if (rst) begin
       resp_toggle <= 1'b0;
       resp_data <= 24'b0;
-    end else if (lane_out_valid) begin
+    end else if (mac_out_valid) begin
       resp_toggle <= ~resp_toggle;
-      resp_data <= lane_out;
+      resp_data <= mac_out;
     end
   end
   reg resp_clk_d1, resp_clk_d2;
@@ -110,7 +110,7 @@
   assign valid = resp_clk_d1 ^ resp_clk_d2;
   assign result = resp_data_clk;
 `else
-  lane arithmetic(.a(state[4095:3840]), .b(state[3839:3584]),
+  mac arithmetic(.a(state[4095:3840]), .b(state[3839:3584]),
     .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]), .out(result));
 `endif
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
