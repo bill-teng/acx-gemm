@@ -5,7 +5,6 @@ pub struct Command {
     start: bool,
     queue_base: u64,
     count: u32,
-    all_done: bool,  // Every engine that shares the queue has finished it.
 }
 
 // This engine's place among those that share a queue. Tied to build-time constants.
@@ -353,8 +352,10 @@ fn after_write<TC: bool>(s: State, slot: Slot) -> State {
     }
 }
 
+// Holds the result of a queue until all_done, when every engine that shares it has finished.
 fn step<CLOCKED: bool, TC: bool>(
-    s: State, cmd: Command, slot: Slot, bus: BusIn, result: u24, result_valid: bool,
+    s: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    result_valid: bool,
 ) -> (State, BusOut, bool, bool) {
     let lane_done = s.pending && (!CLOCKED || result_valid);
     let st0 = if lane_done { retire_lane(s, result) } else { s };
@@ -465,43 +466,45 @@ fn step<CLOCKED: bool, TC: bool>(
                     else if bus.bresp != u2:0 { State { phase: ERROR, ..st1 } }
                     else { after_write<TC>(st1, slot) },
         DRAIN => if bus.rvalid && bus.rlast { State { phase: ERROR, ..st1 } } else { st1 },
-        _ => if !cmd.start && !st1.pending && cmd.all_done { zero!<State>() } else { st1 },
+        _ => if !cmd.start && !st1.pending && all_done { zero!<State>() } else { st1 },
     };
 
     (next, bus_out, launch, st1.phase == REQUEST && read_is_weight(st1))
 }
 
 pub fn engine(
-    state: State, cmd: Command, slot: Slot, bus: BusIn, result: u24,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
 ) -> (State, BusOut) {
-    let (ns, bus_out, _, _) = step<false, false>(state, cmd, slot, bus, result, true);
+    let (ns, bus_out, _, _) = step<false, false>(state, cmd, slot, all_done, bus, result, true);
     (ns, bus_out)
 }
 
 pub fn scheduled(
-    state: State, cmd: Command, slot: Slot, bus: BusIn, result: u24, result_valid: bool,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    result_valid: bool,
 ) -> (State, BusOut, bool) {
-    let (ns, bus_out, launch, _) = step<true, false>(state, cmd, slot, bus, result, result_valid);
+    let (ns, bus_out, launch, _) =
+        step<true, false>(state, cmd, slot, all_done, bus, result, result_valid);
     (ns, bus_out, launch)
 }
 
 pub fn tc_engine(
-    state: State, cmd: Command, slot: Slot, bus: BusIn, result: u24, result_valid: bool,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    result_valid: bool,
 ) -> (State, BusOut, bool, bool) {
-    step<true, true>(state, cmd, slot, bus, result, result_valid)
+    step<true, true>(state, cmd, slot, all_done, bus, result, result_valid)
 }
 
 const ALONE = Slot { index: u32:0, engines: u32:1 };
-const IDLE_PINS = Command { all_done: true, ..zero!<Command>() };
 
 #[test]
 fn test_error_waits_for_pending_lane() {
     let busy = State { phase: ERROR, pending: true, submitted: true, ..zero!<State>() };
-    let (waiting, bus, _) = scheduled(busy, IDLE_PINS, ALONE, zero!<BusIn>(), u24:0, false);
+    let (waiting, bus, _) = scheduled(busy, zero!<Command>(), ALONE, true, zero!<BusIn>(), u24:0, false);
     assert_eq((waiting.phase, waiting.pending), (ERROR, true));
     assert_eq((bus.ready, bus.done, bus.error), (false, false, false));
 
-    let (idle, bus, _) = scheduled(waiting, IDLE_PINS, ALONE, zero!<BusIn>(), u24:0x3f8000, true);
+    let (idle, bus, _) = scheduled(waiting, zero!<Command>(), ALONE, true, zero!<BusIn>(), u24:0x3f8000, true);
     assert_eq(idle, zero!<State>());
     assert_eq((bus.ready, bus.done, bus.error), (false, true, true));
 }
@@ -511,7 +514,7 @@ const LOW = u32:0x22 ++ u32:0x2220 ++ u32:0 ++ u32:97 ++ u32:11 ++ u32:3 ++ u32:
 const HIGH = u64:0x60 ++ u64:0x80 ++ u64:0xa0 ++ u64:0xc0;
 
 fn tc_step(s: State, cmd: Command, bus: BusIn) -> (State, BusOut, bool, bool) {
-    tc_engine(s, cmd, ALONE, bus, u24:0, false)
+    tc_engine(s, cmd, ALONE, true, bus, u24:0, false)
 }
 
 fn load(low: Beat, high: Beat) -> State {
@@ -525,7 +528,7 @@ fn load(low: Beat, high: Beat) -> State {
 
 #[test]
 fn test_fetches_descriptor_from_ddr() {
-    let cmd = Command { start: true, queue_base: u64:64, count: u32:2, all_done: false };
+    let cmd = Command { start: true, queue_base: u64:64, count: u32:2 };
     let (s, _, _, _) = tc_step(zero!<State>(), cmd, zero!<BusIn>());
     let ready = BusIn { arready: true, ..zero!<BusIn>() };
     let (s, bus, _, weight) = tc_step(s, zero!<Command>(), ready);
@@ -556,13 +559,12 @@ fn test_queue_advances_until_the_last_job() {
     let failed = BusIn { bresp: u2:2, ..ok };
     let (s, _, _, _) = tc_step(last_write, zero!<Command>(), failed);
     let (s, bus, _, _) = tc_step(s, zero!<Command>(), zero!<BusIn>());
-    assert_eq((s.phase, bus.done, bus.error), (ERROR, true, true));
-    let (s, _, _, _) = tc_step(s, IDLE_PINS, zero!<BusIn>());
+    assert_eq((bus.done, bus.error), (true, true));
     assert_eq(s, zero!<State>());
 }
 
 fn start(queue_base: u64, count: u32) -> u4 {
-    let cmd = Command { start: true, queue_base, count, all_done: false };
+    let cmd = Command { start: true, queue_base, count };
     let (s, _, _, _) = tc_step(zero!<State>(), cmd, zero!<BusIn>());
     s.phase
 }
@@ -573,8 +575,8 @@ fn test_rejects_bad_queues() {
     assert_eq(start(u64:32, u32:1), ERROR);
     assert_eq(start(u64:1 << u32:40, u32:1), ERROR);
     // Only TC engines limit the address.
-    let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1, all_done: false };
-    let (s, _, _) = scheduled(zero!<State>(), cmd, ALONE, zero!<BusIn>(), u24:0, false);
+    let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
+    let (s, _, _) = scheduled(zero!<State>(), cmd, ALONE, true, zero!<BusIn>(), u24:0, false);
     assert_eq(s.phase, FETCH);
 }
 
@@ -653,10 +655,14 @@ fn test_engine_without_a_share_skips_the_job() {
 }
 
 #[test]
-fn test_done_waits_for_every_engine() {
-    let done = State { phase: DONE, ..zero!<State>() };
-    let (s, bus, _, _) = tc_step(done, zero!<Command>(), zero!<BusIn>());
-    assert_eq((s, bus.done, bus.ready), (done, true, false));
-    let (s, _, _, _) = tc_step(done, IDLE_PINS, zero!<BusIn>());
-    assert_eq(s, zero!<State>());
+fn test_result_waits_for_every_engine() {
+    for (phase, ()) in [DONE, ERROR] {
+        let ended = State { phase, ..zero!<State>() };
+        let pins = zero!<Command>();
+        let (s, bus, _) =
+            scheduled(ended, pins, ALONE, false, zero!<BusIn>(), u24:0, false);
+        assert_eq((s, bus.ready, bus.done, bus.error), (ended, false, true, phase == ERROR));
+        let (s, _, _) = scheduled(ended, pins, ALONE, true, zero!<BusIn>(), u24:0, false);
+        assert_eq(s, zero!<State>());
+    }(())
 }
