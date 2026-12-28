@@ -93,9 +93,9 @@ python bench/report.py build
 python -m bench.sweep > build/bounds.csv
 ```
 
-[pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. For an offline build supply `-DXLS_BIN=/absolute/tool/directory` with ir_converter_main, opt_main, codegen_main and dslx_interpreter_main. The project does not require a Bazel source build.
+[pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. The project does not require a Bazel source build.
 
-The build emits plain Verilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [lane.x](dslx/math/lane.x) and [engine.x](dslx/core/engine.x).
+The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [lane.x](dslx/math/lane.x) and [engine.x](dslx/core/engine.x).
 
 ## Arithmetic contract
 
@@ -107,7 +107,7 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 ## Command and memory layout
 
-In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake --preset sim -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
+In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
 Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [Command.split](model/dispatch.py) partitions work across ports while preserving aligned C offsets.
 
@@ -137,11 +137,11 @@ The port sweep uses independent banks, partition sizes from the dispatcher, and 
 
 The exported clocked lane is an XLS behavioral implementation. The synthesis scripts target the device and allow inspection of inferred resources. The XLS ASAP7 delay model partitions logic into stages and supplies no FPGA timing guarantee.
 
-To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `lane` with the same pins as `build/clocked/lane.v`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
+To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `lane` with the same pins as `build/clocked/lane.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
 
 ```sh
-cmake --preset sim -DVENDOR_LANE=/absolute/path/to/lane.v
-cmake --build --preset sim --target vendor_check
+cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DVENDOR_LANE=/absolute/path/to/lane.sv
+cmake --build build --target vendor_check
 ```
 
 The optional target substitutes that file only in the verification build. It was exercised with a second XLS pipeline depth. No proprietary model is bundled. A vendor primitive adapter, ACE license, VP815 board shell and NoC bindings are site-specific.
