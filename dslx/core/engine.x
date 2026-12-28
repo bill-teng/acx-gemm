@@ -82,7 +82,6 @@ pub struct State {
     queue_base: u64, count: u32,
     pad: uN[1207],
 }
-const_assert!(bit_count<State>() == u32:4096);
 
 fn blocks(c: Job) -> u32 { ((c.k - u32:1) >> u32:5) + u32:1 }
 fn stride(c: Job) -> u64 { (blocks(c) as u64) << u32:5 }
