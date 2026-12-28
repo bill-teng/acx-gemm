@@ -185,12 +185,3 @@ function(add_sim)
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
   endif()
 endfunction()
-
-function(add_sim_test NAME TEST)
-  add_custom_target("check_${NAME}"
-    COMMAND "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::${TEST}"
-      --build-dir "${CMAKE_BINARY_DIR}"
-    DEPENDS "sim_${NAME}"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    VERBATIM)
-endfunction()
