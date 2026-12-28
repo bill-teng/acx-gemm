@@ -140,6 +140,22 @@ async def tick(d):
     await Timer(1, unit="ns")
 
 
+def cut(m, n, bases, operands, jobs):
+    """Cut a job into contiguous jobs by row, or by column if it has a single row."""
+    a, b, sa, sb, c = bases
+    for i in range(jobs):
+        lo, hi = (edge * (n if m == 1 else m) // jobs for edge in (i, i + 1))
+        if m == 1:
+            step_b, step_sb = len(operands[1]) // n, len(operands[3]) // n
+            yield (1, hi - lo), (a, b + lo * step_b, sa, sb + lo * step_sb, c + 3 * lo)
+        else:
+            step_a, step_sa = len(operands[0]) // m, len(operands[2]) // m
+            yield (
+                (hi - lo, n),
+                (a + lo * step_a, b, sa + lo * step_sa, sb, c + 3 * n * lo),
+            )
+
+
 async def execute(
     d,
     size,
@@ -148,16 +164,16 @@ async def execute(
     fault="",
     seed=815,
     sample=False,
-    parts=1,
-    queue_base=QUEUE,
+    jobs=1,
+    ports=None,
 ):
-    """Queue a job as `parts` descriptors, serve the engine's memory and check C.
+    """Queue a job as `jobs` descriptors, serve the memory of every port and check C.
 
     A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
     a zeroed "descriptor" after the job.
     """
     m, n, k = size
-    rng = random.Random(seed)
+    ports = ports or [d]
     gen = torch.Generator().manual_seed(seed)
     # With full dimensions still on the DUT, allocate only the first tile.
     rows, cols = (
@@ -178,118 +194,127 @@ async def execute(
         )
     base = address
     memory = bytearray([0xA5]) * (3 * rows * cols + 32)
-    job = acx.gemm_descriptor(m, n, k, decode, *bases, base)
-    queue = b"".join(map(bytes, job.split(parts)))
-    assert len(queue) == parts * DESCRIPTOR_BYTES
+    queue = b"".join(
+        bytes(acx.gemm_descriptor(*part, k, decode, *part_bases))
+        for part, part_bases in cut(m, n, [*bases, base], (a, b, sa, sb), jobs)
+    )
     if fault == "descriptor":
         queue += bytes(DESCRIPTOR_BYTES)
-    assert queue_base + len(queue) <= OPERANDS
-    regions.append((queue_base, queue))
-    d.queue_base.value = queue_base
+    assert QUEUE + len(queue) <= OPERANDS
+    regions.append((QUEUE, queue))
+    d.queue_base.value = QUEUE
     d.count.value = len(queue) // DESCRIPTOR_BYTES
     assert d.ready.value
     d.start.value = 1
-    await tick(d)
+    await tick(ports[0])
     d.start.value = 0
-    reads = []
-    aw = wd = None
-    response = sending = False
-    rd_bytes = wr_bytes = 0
     writes = bytearray(3 * rows * cols)
-    held = {}
 
-    def allow():
-        return not stalls or rng.random() > STALL_PROBABILITY
+    async def serve(port, rng):
+        reads = []
+        aw = wd = None
+        response = sending = False
+        rd_bytes = wr_bytes = 0
+        held = {}
 
-    for cycle in range(200 + m * n * (250 + 60 * ((k + 31) // 32))):
-        d.arready.value = not reads and allow()
-        d.awready.value = aw is None and allow()
-        d.wready.value = wd is None and allow()
-        sending = sending or (bool(reads) and allow())
-        d.rvalid.value = sending
-        d.rlast.value = len(reads) == 1
-        source = "fetch" if reads and reads[0] < OPERANDS else "read"
-        d.rresp.value = 2 if fault == source else 0
-        if sending:
-            addr = reads[0]
-            data = next(
-                buf[addr - lo : addr - lo + BEAT_BYTES]
-                for lo, buf in regions
-                if lo <= addr < lo + len(buf)
-            )
-            assert len(data) == BEAT_BYTES
-            d.rdata.value = int.from_bytes(data, "little")
-        d.bvalid.value = response
-        d.bresp.value = 2 if fault == "write" else 0
-        await Timer(100, unit="ps")
+        def allow():
+            return not stalls or rng.random() > STALL_PROBABILITY
 
-        def v(name):
-            return int(getattr(d, name).value)
+        for cycle in range(200 + m * n * (250 + 60 * ((k + 31) // 32))):
+            port.arready.value = not reads and allow()
+            port.awready.value = aw is None and allow()
+            port.wready.value = wd is None and allow()
+            sending = sending or (bool(reads) and allow())
+            port.rvalid.value = sending
+            port.rlast.value = len(reads) == 1
+            source = "fetch" if reads and reads[0] < OPERANDS else "read"
+            port.rresp.value = 2 if fault == source else 0
+            if sending:
+                addr = reads[0]
+                data = next(
+                    buf[addr - lo : addr - lo + BEAT_BYTES]
+                    for lo, buf in regions
+                    if lo <= addr < lo + len(buf)
+                )
+                assert len(data) == BEAT_BYTES
+                port.rdata.value = int.from_bytes(data, "little")
+            port.bvalid.value = response
+            port.bresp.value = 2 if fault == "write" else 0
+            await Timer(100, unit="ps")
 
-        if v("done"):
-            assert bool(v("error")) == bool(fault)
-            assert not reads and not response and aw is None and wd is None
-            await tick(d)
-            break
-        for ch, fields in (
-            ("ar", ("araddr", "arlen")),
-            ("aw", ("awaddr",)),
-            ("w", ("wdata", "wstrb")),
-        ):
-            if ch in held:
-                assert v(ch + "valid") and held[ch] == tuple(map(v, fields))
-            if v(ch + "valid") and not v(ch + "ready"):
-                held[ch] = tuple(map(v, fields))
-            else:
-                held.pop(ch, None)
-        if v("arvalid") and v("arready"):
-            addr, count = v("araddr"), v("arlen") + 1
-            assert v("arsize") == AXI_SIZE and v("arburst") == 1
-            assert (
-                addr % BEAT_BYTES == 0
-                and addr % BURST_BOUNDARY + count * BEAT_BYTES <= BURST_BOUNDARY
-                and addr + count * BEAT_BYTES <= base
-            )
-            reads = list(range(addr, addr + count * BEAT_BYTES, BEAT_BYTES))
-        if sending and v("rready"):
-            reads.pop(0)
-            sending = False
-            rd_bytes += BEAT_BYTES
-        if v("awvalid") and v("awready"):
-            aw = v("awaddr")
-            assert (
-                aw % BEAT_BYTES == 0
-                and v("awsize") == AXI_SIZE
-                and v("awlen") == 0
-                and v("awburst") == 1
-            )
-        if v("wvalid") and v("wready"):
-            assert v("wlast")
-            wd = v("wdata").to_bytes(BEAT_BYTES, "little"), v("wstrb")
-        sampled = False
-        if response and v("bready"):
-            sampled = sample and all(writes)
-            response = False
-        if aw is not None and wd is not None and allow():
-            for off, byte in enumerate(wd[0]):
-                if wd[1] >> off & 1:
-                    row, byte_index = divmod(aw + off - base, 3 * n)
-                    assert row < rows and byte_index < cols * 3
-                    index = row * cols * 3 + byte_index
-                    assert 0 <= index < len(writes) and not writes[index]
-                    memory[index] = byte
-                    writes[index] = 1
-            wr_bytes += BEAT_BYTES
-            response = True
-            aw = wd = None
-        await tick(d)
-        if sampled:
-            d.rst.value = 1
-            await tick(d)
-            d.rst.value = 0
-            break
-    else:
+            def v(name):
+                return int(getattr(port, name).value)
+
+            if d.done.value:
+                assert bool(d.error.value) == bool(fault)
+                assert not reads and not response and aw is None and wd is None
+                await tick(port)
+                return cycle + 1, rd_bytes, wr_bytes
+            for ch, fields in (
+                ("ar", ("araddr", "arlen")),
+                ("aw", ("awaddr",)),
+                ("w", ("wdata", "wstrb")),
+            ):
+                if ch in held:
+                    assert v(ch + "valid") and held[ch] == tuple(map(v, fields))
+                if v(ch + "valid") and not v(ch + "ready"):
+                    held[ch] = tuple(map(v, fields))
+                else:
+                    held.pop(ch, None)
+            if v("arvalid") and v("arready"):
+                addr, count = v("araddr"), v("arlen") + 1
+                assert v("arsize") == AXI_SIZE and v("arburst") == 1
+                assert (
+                    addr % BEAT_BYTES == 0
+                    and addr % BURST_BOUNDARY + count * BEAT_BYTES <= BURST_BOUNDARY
+                    and addr + count * BEAT_BYTES <= base
+                )
+                reads = list(range(addr, addr + count * BEAT_BYTES, BEAT_BYTES))
+            if sending and v("rready"):
+                reads.pop(0)
+                sending = False
+                rd_bytes += BEAT_BYTES
+            if v("awvalid") and v("awready"):
+                aw = v("awaddr")
+                assert (
+                    aw % BEAT_BYTES == 0
+                    and v("awsize") == AXI_SIZE
+                    and v("awlen") == 0
+                    and v("awburst") == 1
+                )
+            if v("wvalid") and v("wready"):
+                assert v("wlast")
+                wd = v("wdata").to_bytes(BEAT_BYTES, "little"), v("wstrb")
+            sampled = False
+            if response and v("bready"):
+                sampled = sample and all(writes)
+                response = False
+            if aw is not None and wd is not None and allow():
+                for off, byte in enumerate(wd[0]):
+                    if wd[1] >> off & 1:
+                        row, byte_index = divmod(aw + off - base, 3 * n)
+                        assert row < rows and byte_index < cols * 3
+                        index = row * cols * 3 + byte_index
+                        assert 0 <= index < len(writes) and not writes[index]
+                        memory[index] = byte
+                        writes[index] = 1
+                wr_bytes += BEAT_BYTES
+                response = True
+                aw = wd = None
+            await tick(port)
+            if sampled:
+                port.rst.value = 1
+                await tick(port)
+                port.rst.value = 0
+                return cycle + 1, rd_bytes, wr_bytes
         raise AssertionError(f"timeout {size} decode={decode}")
+
+    tasks = [
+        cocotb.start_soon(serve(port, random.Random(seed + i)))
+        for i, port in enumerate(ports)
+    ]
+    await cocotb.triggers.Combine(*tasks)
+    cycles, rd_bytes, wr_bytes = zip(*(task.result() for task in tasks))
     if fault in ("fetch", "read", "write"):
         return
     assert all(writes) and memory[-32:] == bytes([0xA5]) * 32
@@ -303,10 +328,10 @@ async def execute(
         "decode": decode,
         "stalls": stalls,
         "seed": seed,
-        "cycles": cycle + 1,
+        "cycles": max(cycles),
         "macs": rows * cols * k,
-        "read_bytes": rd_bytes,
-        "write_bus_bytes": wr_bytes,
+        "read_bytes": sum(rd_bytes),
+        "write_bus_bytes": sum(wr_bytes),
         "outputs": rows * cols,
         "sampled": sample,
     }
@@ -322,7 +347,7 @@ class Port:
 
     def __getattr__(self, name):
         signal = getattr(self.dut, name)
-        width = len(signal) // len(self.dut.start)
+        width = len(signal) // len(self.dut.arvalid)
         shift = self.index * width
         mask = (1 << width) - 1
         shadow = self.shadow
@@ -366,6 +391,8 @@ async def regression(d):
     if hasattr(d, "mlp_clk"):
         d.mlp_clk.value = 0
     d.queue_base.value = d.count.value = 0
+    if hasattr(d, "all_done"):
+        d.all_done.value = 1
     d.rst.value = 1
     await tick(d)
     d.rst.value = 0
@@ -379,57 +406,24 @@ async def regression(d):
                 cocotb.clock.Clock(d.mlp_clk, 1666, unit="ps").start(start_high=False)
             )
         shadow = {}
-        jobs = [
-            cocotb.start_soon(
-                execute(
-                    Port(d, i, shadow),
-                    (1 + i, 32, 65),
-                    bool(i % 2),
-                    True,
-                    seed=815 + i,
-                    parts=1 + i,
-                    queue_base=QUEUE * (1 + i),
-                )
-            )
-            for i in range(len(d.start))
-        ]
-        await cocotb.triggers.Combine(*jobs)
-        # Equal work per run with independent memory banks. A batch of descriptors
-        # completes when the last port returns. No shared-NoC timing is assumed.
+        ports = [Port(d, i, shadow) for i in range(len(d.arvalid))]
+        count = len(ports)
+        # The ports build one C together: more rows than ports, fewer rows, fewer of both.
+        for size in ((2 * count + 1, 3, 65), (1, 2 * count + 1, 65), (1, 1, 33)):
+            for decode in (False, True):
+                await execute(d, size, decode, True, ports=ports)
+        await execute(d, (3, 2 * count, 65), False, True, jobs=3, ports=ports)
+        # Only port 0 has work here, so the others finish without an error.
+        for fault in ("read", "write"):
+            await execute(d, (1, 1, 32), True, True, fault, ports=ports)
+        await execute(d, (1, 1, 32), True, True, "descriptor", ports=ports)
+        # Each port has its own memory bank. No shared-NoC timing is assumed.
         records = []
         for decode in (False, True):
             size = shapes(1 if decode else 4)["linear.state_read"]
-            for count in (1, 2, 4, 8, 16):
-                if count > len(d.start):
-                    break
-                parts = acx.gemm_descriptor(*size, decode).split(count)
-                if len(parts) != count:
-                    continue
-                for stalls in (False, True):
-                    jobs = [
-                        cocotb.start_soon(
-                            execute(
-                                Port(d, i, shadow),
-                                (part.m, part.n, part.k),
-                                decode,
-                                stalls,
-                                seed=815 + i,
-                            )
-                        )
-                        for i, part in enumerate(parts)
-                    ]
-                    await cocotb.triggers.Combine(*jobs)
-                    samples = [job.result() for job in jobs]
-                    records.append(
-                        {
-                            "shape": size,
-                            "ports": count,
-                            "stalls": stalls,
-                            "decode": decode,
-                            "cycles": max(x["cycles"] for x in samples),
-                            "per_port": samples,
-                        }
-                    )
+            for stalls in (False, True):
+                result = await execute(d, size, decode, stalls, ports=ports)
+                records.append(dict(ports=count, **result))
         Path(os.environ["REPORT"]).with_name("ports.json").write_text(
             json.dumps(records, indent=2) + "\n"
         )
@@ -448,7 +442,7 @@ async def regression(d):
     # One engine must compute the same C from a split job as from a whole one.
     for size, decode in (((1, 96, 65), True), ((5, 32, 33), False)):
         for stalls in (False, True):
-            await execute(d, size, decode, stalls, parts=3)
+            await execute(d, size, decode, stalls, jobs=3)
     cases = [
         ("tail", (3, 11, 97), False),
         ("scale_boundary", (1, 3, 1057), True),
