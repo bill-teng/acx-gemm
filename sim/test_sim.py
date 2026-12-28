@@ -35,6 +35,8 @@ def run(
     results.unlink(missing_ok=True)
     # Verilator calls every trace dump.vcd, so name each one after its simulation.
     trace = ["--trace-file", f"{name}.vcd"] if SIM == "verilator" else []
+    # cocotb gives the simulator's own Python this path, whatever PYTHONPATH says.
+    sys.path.insert(0, str(BUILD / "host"))
     get_runner(SIM).test(
         test_module=target["module"],
         hdl_toplevel=target["top"],
@@ -49,9 +51,6 @@ def run(
         extra_env={
             **target["env"],
             "SIM_TOP": target["top"],
-            "PYTHONPATH": os.pathsep.join(
-                [str(BUILD / "host"), str(ROOT / "sim"), str(ROOT), *sys.path]
-            ),
             "REPORT": str(Path(target["rtl_dir"]) / "performance.json"),
             **extra_env,
         },
