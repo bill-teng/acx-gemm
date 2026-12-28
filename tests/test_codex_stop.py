@@ -21,7 +21,6 @@ def checkout(tmp_path):
     (root / "tests").mkdir()
     (root / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
     shutil.copy(ROOT / "pyproject.toml", root)
-    shutil.copy(ROOT / "check", root)
     (root / "tests/test_example.py").write_text("def test_ok():\n    assert True\n")
     return root
 

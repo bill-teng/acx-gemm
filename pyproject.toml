@@ -12,6 +12,7 @@ test = [
     "torch==2.15.0",
 ]
 check = [
+    "tox==4.71.1",
     { include-group = "lint" },
     { include-group = "test" },
 ]
@@ -23,6 +24,19 @@ sim = [
 
 [tool.uv]
 package = false
+
+[tool.tox]
+env_list = ["check"]
+
+[tool.tox.env.check]
+package = "skip"
+allowlist_externals = ["{tox_root}/.venv/bin/*"]
+ignore_errors = true
+commands = [
+    ["{tox_root}/.venv/bin/ruff", "check", "--no-cache", "--no-fix", "."],
+    ["{tox_root}/.venv/bin/ruff", "format", "--no-cache", "--check", "."],
+    ["{tox_root}/.venv/bin/python", "-B", "-m", "pytest"],
+]
 
 [tool.ruff]
 target-version = "py312"

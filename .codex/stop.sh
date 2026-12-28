@@ -1,5 +1,6 @@
 #!/bin/sh
-if report=$("$(dirname "$0")/../check" </dev/null 2>&1); then
+cd "$(dirname "$0")/.." || exit 1
+if report=$(.venv/bin/tox -q </dev/null 2>&1); then
     exit 0
 fi
 

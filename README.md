@@ -4,10 +4,10 @@ This project computes C = A × B with MXINT8 inputs and packed FP24 outputs. A s
 
 ## Run the Python checks
 
-Run all Python checks from the repository root.
+From the repository root, run all Python checks with the project environment activated.
 
 ```sh
-./check
+tox
 ```
 
 The command runs Ruff lint, Ruff formatting checks, and pytest. It runs all three even if one fails and exits nonzero on any failure.
@@ -19,11 +19,12 @@ Skip the first command if you already have a Python 3.12 environment in `.venv`.
 ```sh
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python --group check
+source .venv/bin/activate
 ```
 
-The `check` group in [pyproject.toml](pyproject.toml) includes `lint` and `test`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
+The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
 
-For Codex, install `jq` on your PATH and review [the Stop hook](.codex/stop.sh) before trusting it in `/hooks`. It runs `./check` and requests at most one correction pass.
+For Codex, install `jq` on your PATH and review [the Stop hook](.codex/stop.sh) before trusting it in `/hooks`. It runs `tox` and requests at most one correction pass.
 
 ## TC32 memory topology
 
@@ -50,7 +51,7 @@ Use Python 3.12, uv, a C++ compiler, GNU Make, and Verilator. On the tested Appl
 ```sh
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-uv pip install --group lint --group sim
+uv pip install --group check --group sim
 cmake --preset sim
 cmake --build --preset sim
 ctest --preset sim

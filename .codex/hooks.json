@@ -7,7 +7,7 @@
             "type": "command",
             "command": "sh \"$(git rev-parse --show-toplevel)/.codex/stop.sh\"",
             "timeout": 180,
-            "statusMessage": "Checking Python lint, formatting, and tests with uv"
+            "statusMessage": "Checking Python lint, formatting, and tests with tox"
           }
         ]
       }
