@@ -186,15 +186,11 @@ xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/direct.x OUTPUT "${tc_dir}/direct.sv")
 configure_gemm(OUTPUT "${tc_dir}/gemm.sv" CLOCKED TC)
-configure_file(rtl/tc_array.v.in "${tc_dir}/tc_array.v" @ONLY)
-add_custom_command(
-  OUTPUT "${tc_dir}/array.sv"
-  COMMAND "${CMAKE_COMMAND}" "-DOUT=${tc_dir}/array.sv" "-DIN=${tc_dir}/fabric.sv;${tc_dir}/direct.sv;${tc_dir}/tc_array.v" -P "${CMAKE_SOURCE_DIR}/cmake/concat.cmake"
-  DEPENDS "${tc_dir}/fabric.sv" "${tc_dir}/direct.sv" "${tc_dir}/tc_array.v" "${CMAKE_SOURCE_DIR}/cmake/concat.cmake"
-  VERBATIM)
+configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
+set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/direct.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
 if(VERILATOR)
   set(TC_LINT COMMAND "${VERILATOR}" --lint-only --top-module gemm_array
-    "${tc_dir}/array.sv" "${tc_dir}/gemm.sv" "${tc_dir}/lane.sv" "${tc_dir}/engine.sv")
+    ${tc_rtl} "${tc_dir}/lane.sv")
 endif()
 add_custom_command(
   OUTPUT "${tc_dir}/.stamp"
@@ -204,12 +200,12 @@ add_custom_command(
   ${TC_LINT}
   COMMAND "${CMAKE_COMMAND}" -E touch "${tc_dir}/.stamp"
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-  DEPENDS ${export_scripts} "${clocked}/lane.sv" "${tc_dir}/engine.sv" "${tc_dir}/array.sv" "${tc_dir}/gemm.sv"
+  DEPENDS ${export_scripts} "${clocked}/lane.sv" ${tc_rtl}
   COMMENT "Linting the TC${NUM_TC} array"
   VERBATIM)
 add_custom_target(tc${NUM_TC} ALL DEPENDS "${tc_dir}/.stamp")
 add_dependencies(tc${NUM_TC} pipeline)
 add_sim(NAME tc${NUM_TC} TOP gemm_array MODULE check_tc RTL_DIR "${tc_dir}" TEST test_tc
-  SOURCES "${tc_dir}/array.sv" "${tc_dir}/engine.sv" "${clocked}/lane.sv" "${tc_dir}/gemm.sv"
+  SOURCES ${tc_rtl} "${clocked}/lane.sv"
   VERILATOR_ARGS --no-public-flat-rw --public-depth 1
   TARGET_DEPENDS tc${NUM_TC})
