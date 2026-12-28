@@ -1,3 +1,7 @@
+import axi;
+
+type MasterIn = axi::MasterIn;
+type MasterOut = axi::MasterOut;
 type Beat = uN[256];
 
 // Runs `count` descriptors, which lie next to each other from the address `queue_base`.
@@ -20,32 +24,10 @@ pub struct Job {
     a_base: u64, b_base: u64, sa_base: u64, sb_base: u64, c_base: u64,
 }
 
-pub struct BusIn {
-    arready: bool,
-    rvalid: bool,
-    rdata: Beat,
-    rresp: u2,
-    rlast: bool,
-    awready: bool,
-    wready: bool,
-    bvalid: bool,
-    bresp: u2,
-}
-
-pub struct BusOut {
+pub struct Status {
     ready: bool,
     done: bool,
     error: bool,
-    arvalid: bool,
-    araddr: u64,
-    arlen: u8,
-    rready: bool,
-    awvalid: bool,
-    awaddr: u64,
-    wvalid: bool,
-    wdata: Beat,
-    wstrb: u32,
-    bready: bool,
 }
 
 const IDLE = u4:0;
@@ -354,9 +336,9 @@ fn after_write<TC: bool>(s: State, slot: Slot) -> State {
 
 // Holds the result of a queue until all_done, when every engine that shares it has finished.
 fn step<CLOCKED: bool, TC: bool>(
-    s: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    s: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
     result_valid: bool,
-) -> (State, BusOut, bool, bool) {
+) -> (State, Status, MasterOut, bool, bool) {
     let lane_done = s.pending && (!CLOCKED || result_valid);
     let st0 = if lane_done { retire_lane(s, result) } else { s };
     let launch = CLOCKED && st0.pending && !st0.submitted;
@@ -375,10 +357,12 @@ fn step<CLOCKED: bool, TC: bool>(
     // A read can fail while the lane is busy. Its late result must not reach the next command.
     let failed = st1.phase == ERROR && !st1.pending;
 
-    let bus_out = BusOut {
+    let status = Status {
         ready: st1.phase == IDLE,
         done: st1.phase == DONE || failed,
         error: failed,
+    };
+    let bus_out = MasterOut {
         arvalid,
         araddr: if fetching { st1.queue_base } else if arvalid { read_addr(st1, slot) } else { u64:0 },
         arlen: if fetching || (arvalid && read_is_two_beats(st1, slot)) { u8:1 } else { u8:0 },
@@ -469,29 +453,29 @@ fn step<CLOCKED: bool, TC: bool>(
         _ => if !cmd.start && !st1.pending && all_done { zero!<State>() } else { st1 },
     };
 
-    (next, bus_out, launch, st1.phase == REQUEST && read_is_weight(st1))
+    (next, status, bus_out, launch, st1.phase == REQUEST && read_is_weight(st1))
 }
 
 pub fn engine(
-    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
-) -> (State, BusOut) {
-    let (ns, bus_out, _, _) = step<false, false>(state, cmd, slot, all_done, bus, result, true);
-    (ns, bus_out)
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
+) -> (State, Status, MasterOut) {
+    let (ns, status, bus_out, _, _) = step<false, false>(state, cmd, slot, all_done, bus, result, true);
+    (ns, status, bus_out)
 }
 
 pub fn scheduled(
-    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
     result_valid: bool,
-) -> (State, BusOut, bool) {
-    let (ns, bus_out, launch, _) =
+) -> (State, Status, MasterOut, bool) {
+    let (ns, status, bus_out, launch, _) =
         step<true, false>(state, cmd, slot, all_done, bus, result, result_valid);
-    (ns, bus_out, launch)
+    (ns, status, bus_out, launch)
 }
 
 pub fn tc_engine(
-    state: State, cmd: Command, slot: Slot, all_done: bool, bus: BusIn, result: u24,
+    state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
     result_valid: bool,
-) -> (State, BusOut, bool, bool) {
+) -> (State, Status, MasterOut, bool, bool) {
     step<true, true>(state, cmd, slot, all_done, bus, result, result_valid)
 }
 
@@ -500,38 +484,38 @@ const ALONE = Slot { index: u32:0, engines: u32:1 };
 #[test]
 fn test_error_waits_for_pending_lane() {
     let busy = State { phase: ERROR, pending: true, submitted: true, ..zero!<State>() };
-    let (waiting, bus, _) = scheduled(busy, zero!<Command>(), ALONE, true, zero!<BusIn>(), u24:0, false);
+    let (waiting, status, _, _) = scheduled(busy, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0, false);
     assert_eq((waiting.phase, waiting.pending), (ERROR, true));
-    assert_eq((bus.ready, bus.done, bus.error), (false, false, false));
+    assert_eq((status.ready, status.done, status.error), (false, false, false));
 
-    let (idle, bus, _) = scheduled(waiting, zero!<Command>(), ALONE, true, zero!<BusIn>(), u24:0x3f8000, true);
+    let (idle, status, _, _) = scheduled(waiting, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0x3f8000, true);
     assert_eq(idle, zero!<State>());
-    assert_eq((bus.ready, bus.done, bus.error), (false, true, true));
+    assert_eq((status.ready, status.done, status.error), (false, true, true));
 }
 
 // Each field of this descriptor has a different value.
 const LOW = u32:0x22 ++ u32:0x2220 ++ u32:0 ++ u32:97 ++ u32:11 ++ u32:3 ++ u32:1 ++ GEMM;
 const HIGH = u64:0x60 ++ u64:0x80 ++ u64:0xa0 ++ u64:0xc0;
 
-fn tc_step(s: State, cmd: Command, bus: BusIn) -> (State, BusOut, bool, bool) {
+fn tc_step(s: State, cmd: Command, bus: MasterIn) -> (State, Status, MasterOut, bool, bool) {
     tc_engine(s, cmd, ALONE, true, bus, u24:0, false)
 }
 
 fn load(low: Beat, high: Beat) -> State {
-    let first = BusIn { rvalid: true, rdata: low, ..zero!<BusIn>() };
-    let last = BusIn { rvalid: true, rdata: high, rlast: true, ..zero!<BusIn>() };
+    let first = MasterIn { rvalid: true, rdata: low, ..zero!<MasterIn>() };
+    let last = MasterIn { rvalid: true, rdata: high, rlast: true, ..zero!<MasterIn>() };
     let s = State { phase: LOAD, queue_base: u64:64, count: u32:2, ..zero!<State>() };
-    let (s, _, _, _) = tc_step(s, zero!<Command>(), first);
-    let (s, _, _, _) = tc_step(s, zero!<Command>(), last);
+    let (s, _, _, _, _) = tc_step(s, zero!<Command>(), first);
+    let (s, _, _, _, _) = tc_step(s, zero!<Command>(), last);
     s
 }
 
 #[test]
 fn test_fetches_descriptor_from_ddr() {
     let cmd = Command { start: true, queue_base: u64:64, count: u32:2 };
-    let (s, _, _, _) = tc_step(zero!<State>(), cmd, zero!<BusIn>());
-    let ready = BusIn { arready: true, ..zero!<BusIn>() };
-    let (s, bus, _, weight) = tc_step(s, zero!<Command>(), ready);
+    let (s, _, _, _, _) = tc_step(zero!<State>(), cmd, zero!<MasterIn>());
+    let ready = MasterIn { arready: true, ..zero!<MasterIn>() };
+    let (s, _, bus, _, weight) = tc_step(s, zero!<Command>(), ready);
     assert_eq((bus.arvalid, bus.araddr, bus.arlen), (true, u64:64, u8:1));
     assert_eq(weight, false);
     assert_eq(s.phase, LOAD);
@@ -550,22 +534,22 @@ fn test_queue_advances_until_the_last_job() {
     let last_write = State {
         phase: RESPONSE, cfg: job, queue_base: u64:64, count: u32:2, ..zero!<State>()
     };
-    let ok = BusIn { bvalid: true, ..zero!<BusIn>() };
-    let (s, _, _, _) = tc_step(last_write, zero!<Command>(), ok);
+    let ok = MasterIn { bvalid: true, ..zero!<MasterIn>() };
+    let (s, _, _, _, _) = tc_step(last_write, zero!<Command>(), ok);
     assert_eq(s, State { phase: FETCH, queue_base: u64:128, count: u32:1, ..zero!<State>() });
-    let (s, _, _, _) = tc_step(State { count: u32:1, ..last_write }, zero!<Command>(), ok);
+    let (s, _, _, _, _) = tc_step(State { count: u32:1, ..last_write }, zero!<Command>(), ok);
     assert_eq(s.phase, DONE);
 
-    let failed = BusIn { bresp: u2:2, ..ok };
-    let (s, _, _, _) = tc_step(last_write, zero!<Command>(), failed);
-    let (s, bus, _, _) = tc_step(s, zero!<Command>(), zero!<BusIn>());
-    assert_eq((bus.done, bus.error), (true, true));
+    let failed = MasterIn { bresp: u2:2, ..ok };
+    let (s, _, _, _, _) = tc_step(last_write, zero!<Command>(), failed);
+    let (s, status, _, _, _) = tc_step(s, zero!<Command>(), zero!<MasterIn>());
+    assert_eq((status.done, status.error), (true, true));
     assert_eq(s, zero!<State>());
 }
 
 fn start(queue_base: u64, count: u32) -> u4 {
     let cmd = Command { start: true, queue_base, count };
-    let (s, _, _, _) = tc_step(zero!<State>(), cmd, zero!<BusIn>());
+    let (s, _, _, _, _) = tc_step(zero!<State>(), cmd, zero!<MasterIn>());
     s.phase
 }
 
@@ -576,7 +560,7 @@ fn test_rejects_bad_queues() {
     assert_eq(start(u64:1 << u32:40, u32:1), ERROR);
     // Only TC engines limit the address.
     let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
-    let (s, _, _) = scheduled(zero!<State>(), cmd, ALONE, true, zero!<BusIn>(), u24:0, false);
+    let (s, _, _, _) = scheduled(zero!<State>(), cmd, ALONE, true, zero!<MasterIn>(), u24:0, false);
     assert_eq(s.phase, FETCH);
 }
 
@@ -599,10 +583,10 @@ fn test_rejects_bad_descriptors() {
 #[test]
 fn test_fetch_error_drains_the_burst() {
     let s = State { phase: LOAD, queue_base: u64:64, count: u32:1, ..zero!<State>() };
-    let bad = BusIn { rvalid: true, rresp: u2:2, ..zero!<BusIn>() };
-    let (s, _, _, _) = tc_step(s, zero!<Command>(), bad);
+    let bad = MasterIn { rvalid: true, rresp: u2:2, ..zero!<MasterIn>() };
+    let (s, _, _, _, _) = tc_step(s, zero!<Command>(), bad);
     assert_eq(s.phase, DRAIN);
-    let (s, _, _, _) = tc_step(s, zero!<Command>(), BusIn { rlast: true, ..bad });
+    let (s, _, _, _, _) = tc_step(s, zero!<Command>(), MasterIn { rlast: true, ..bad });
     assert_eq(s.phase, ERROR);
 }
 
@@ -659,10 +643,10 @@ fn test_result_waits_for_every_engine() {
     for (phase, ()) in [DONE, ERROR] {
         let ended = State { phase, ..zero!<State>() };
         let pins = zero!<Command>();
-        let (s, bus, _) =
-            scheduled(ended, pins, ALONE, false, zero!<BusIn>(), u24:0, false);
-        assert_eq((s, bus.ready, bus.done, bus.error), (ended, false, true, phase == ERROR));
-        let (s, _, _) = scheduled(ended, pins, ALONE, true, zero!<BusIn>(), u24:0, false);
+        let (s, status, _, _) =
+            scheduled(ended, pins, ALONE, false, zero!<MasterIn>(), u24:0, false);
+        assert_eq((s, status.ready, status.done, status.error), (ended, false, true, phase == ERROR));
+        let (s, _, _, _) = scheduled(ended, pins, ALONE, true, zero!<MasterIn>(), u24:0, false);
         assert_eq(s, zero!<State>());
     }(())
 }

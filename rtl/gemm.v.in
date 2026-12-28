@@ -121,7 +121,7 @@
 `ifdef GEMM_CLOCKED
     .result_valid(valid),
 `endif
-    .out({next_state, {ready, done, error, arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}
+    .out({next_state, {ready, done, error}, {arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}
 `ifdef GEMM_CLOCKED
       , launch
 `endif

@@ -1,30 +1,8 @@
 // Two TCs share a DDR4 endpoint. Each TC has two dedicated GDDR6 readers.
-type Beat = uN[256];
+import axi;
 
-pub struct MasterOut {
-    arvalid: bool,
-    araddr: u64,
-    arlen: u8,
-    rready: bool,
-    awvalid: bool,
-    awaddr: u64,
-    wvalid: bool,
-    wdata: Beat,
-    wstrb: u32,
-    bready: bool,
-}
-
-pub struct MasterIn {
-    arready: bool,
-    rvalid: bool,
-    rdata: Beat,
-    rresp: u2,
-    rlast: bool,
-    awready: bool,
-    wready: bool,
-    bvalid: bool,
-    bresp: u2,
-}
+type MasterIn = axi::MasterIn;
+type MasterOut = axi::MasterOut;
 
 struct WeightState {
     active: bool,
