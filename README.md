@@ -71,15 +71,27 @@ The CPU reference suite uses PyTorch 2.15.0, NumPy, and pytest from the `test` d
 
 ### RTL simulation
 
-The full hardware source tree also requires a C++ compiler, GNU Make, and Verilator. On the tested Apple Silicon host Verilator was installed with `brew install verilator`. The `sim` group adds CMake and cocotb to the test dependencies.
+Install [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html), then add the `sim` group, which adds cocotb to the test dependencies.
 
 ```sh
-uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python --group check --group sim
+```
+
+Build the RTL and run every simulation through a separate tox environment. The default `tox` run stays Python-only.
+
+```sh
+tox -e sim
+```
+
+The run first installs the non-Python tools (CMake, a C++ compiler, GNU Make, and Verilator) into a micromamba environment named `acx-gemm`. Their versions are pinned under `tool.tox.env.sim` in [pyproject.toml](pyproject.toml).
+
+Each run reconfigures `build` from scratch, so pass CMake options on every run, for example `tox -e sim -- -DNUM_TC=8`.
+
+To run CMake, CTest, or the reports directly, activate both environments. Activate `.venv` last so that `python` resolves to it.
+
+```sh
+micromamba activate acx-gemm
 source .venv/bin/activate
-uv pip install --group check --group sim
-cmake --preset sim
-cmake --build --preset sim
-ctest --preset sim
 python bench/report.py build
 python -m bench.sweep > build/bounds.csv
 ```
