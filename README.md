@@ -36,6 +36,14 @@ Codex, Claude Code, and Antigravity (`agy`) run the `check` and `aislop` tox env
 
 In Codex, review both Stop commands in `/hooks` before trusting them.
 
+To run the same checks yourself, use this command from the repository root:
+
+```sh
+.venv/bin/tox -e check,aislop
+```
+
+Use `-e check` or `-e aislop` to run only one. The `aislop` environment needs Node.js 20 or newer and the [aislop](https://github.com/scanaislop/aislop) CLI on the PATH, which `npm install -g aislop@0.25.1` installs.
+
 ## TC32 memory topology
 
 The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS dot lane with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
