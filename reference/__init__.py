@@ -6,6 +6,7 @@ import torch
 
 NAN = 0x7FC000
 INF = 0x7F8000
+NAN_SCALE = 0xFF
 
 
 def quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -24,7 +25,7 @@ def quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     finite = torch.isfinite(peak)
     exponent = torch.frexp(peak).exponent.sub(1).clamp(-127, 127)
     exponent = torch.where(peak == 0, -127, exponent)
-    scale = torch.where(finite, exponent + 127, 255).to(torch.uint8)
+    scale = torch.where(finite, exponent + 127, NAN_SCALE).to(torch.uint8)
     raw = torch.ldexp(blocks, (6 - exponent).unsqueeze(-1))
     raw = torch.where(finite.unsqueeze(-1), raw, 0).round().clamp(-127, 127)
     return raw.to(torch.int8).view(torch.uint8).reshape(
@@ -39,7 +40,7 @@ def dequantize(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     blocks = data.view(torch.int8).to(torch.float32).unflatten(-1, (-1, 32))
     exponents = (scales.to(torch.int32) - 133).unsqueeze(-1)
     values = torch.ldexp(blocks, exponents)
-    values = torch.where(scales.unsqueeze(-1) == 255, float("nan"), values)
+    values = torch.where(scales.unsqueeze(-1) == NAN_SCALE, float("nan"), values)
     return values.flatten(-2)
 
 

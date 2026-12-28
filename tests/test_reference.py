@@ -15,14 +15,24 @@ def test_quantizer_rounding_and_scale_selection():
     assert data.shape == (2, 64)
     assert scales.tolist() == [[127, 125], [0, 255]]
     assert data[0, :7].tolist() == [64, 192, 127, 129, 0, 2, 2]
-    assert data[0, 32].item() == 192
+    negative_64 = 0xC0
+    assert data[0, 32].item() == negative_64
     assert not data[:, 33:].any()
     assert not data[1].any()
 
 
 def test_fp24_and_dequantize_special_values():
     words = torch.tensor(
-        [0x000000, 0x800001, 0x3F8000, 0x420000, 0xC28000, 0x7F8000, 0xFF8000, 0x7FC000],
+        [
+            0x000000,
+            0x800001,
+            0x3F8000,
+            0x420000,
+            0xC28000,
+            0x7F8000,
+            0xFF8000,
+            0x7FC000,
+        ],
         dtype=torch.int32,
     )
     vals = fp24_to_float(words)
@@ -30,10 +40,21 @@ def test_fp24_and_dequantize_special_values():
     assert torch.isposinf(vals[5]) and torch.isneginf(vals[6]) and torch.isnan(vals[7])
 
     roundtrip = float_to_fp24(vals)
-    assert roundtrip[:7].tolist() == [0, 0, 0x3F8000, 0x420000, 0xC28000, 0x7F8000, 0xFF8000]
-    assert roundtrip[7].item() == 0x7FC000
+    assert roundtrip[:7].tolist() == [
+        0,
+        0,
+        0x3F8000,
+        0x420000,
+        0xC28000,
+        0x7F8000,
+        0xFF8000,
+    ]
+    fp24_nan = 0x7FC000
+    assert roundtrip[7].item() == fp24_nan
 
-    raw = torch.full((1, 32), 128, dtype=torch.uint8)  # signed -128 -> -2.0 at scale 127
+    raw = torch.full(
+        (1, 32), 128, dtype=torch.uint8
+    )  # signed -128 -> -2.0 at scale 127
     assert torch.equal(
         dequantize(raw, torch.tensor([[127]], dtype=torch.uint8)),
         torch.full((1, 32), -2.0),
@@ -162,7 +183,8 @@ def test_mxint8_gemm_matches_cpu_pytorch_matmul(m, n, k):
 
     # Quantization + FP24 tolerance against full-precision CPU PyTorch matmul.
     rel_l2 = (got - ref_fp32).norm() / ref_fp32.norm()
-    assert rel_l2 < 2e-2
+    relative_error_limit = 2e-2
+    assert rel_l2 < relative_error_limit
     # Allow at most ten quantization outliers per million outputs. Even
     # outliers must stay within twice the usual absolute error budget.
     atol = 0.05 * k**0.5
