@@ -4,22 +4,26 @@ This project computes C = A × B with MXINT8 inputs and packed FP24 outputs. A s
 
 ## Run the Python checks
 
-Set up the `check` group once from the repository root. Skip the first command if you already have a Python 3.12 environment in `.venv`.
+Run all Python checks from the repository root.
+
+```sh
+./check
+```
+
+The command runs Ruff lint, Ruff formatting checks, and pytest. It runs all three even if one fails and exits nonzero on any failure.
+
+### One-time setup
+
+Skip the first command if you already have a Python 3.12 environment in `.venv`.
 
 ```sh
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python --group check
 ```
 
-The [project configuration](pyproject.toml) combines the `lint` and `test` groups and configures Ruff and pytest. To run each check locally, use the prepared environment.
+The `check` group in [pyproject.toml](pyproject.toml) includes `lint` and `test`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
 
-```sh
-uv run --no-sync ruff check .
-uv run --no-sync ruff format --check .
-uv run --no-sync python -m pytest
-```
-
-For Codex, install `jq` on your PATH and review the Stop hook in `/hooks`. The hook runs all three checks offline, reports failures together, and requests at most one correction pass. It leaves `uv.lock` unchanged. Repeat the install command when dependencies change.
+For Codex, install `jq` on your PATH and review [the Stop hook](.codex/stop.sh) before trusting it in `/hooks`. It runs `./check` and requests at most one correction pass.
 
 ## TC32 memory topology
 

@@ -16,10 +16,12 @@ def checkout(tmp_path):
     root = tmp_path / "GEMM project"
     subprocess.run(["git", "init", "-q", root], check=True)
     (root / ".codex").mkdir()
-    shutil.copy(ROOT / ".codex/hooks.json", root / ".codex")
+    for name in ("hooks.json", "stop.sh"):
+        shutil.copy(ROOT / ".codex" / name, root / ".codex")
     (root / "tests").mkdir()
     (root / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
     shutil.copy(ROOT / "pyproject.toml", root)
+    shutil.copy(ROOT / "check", root)
     (root / "tests/test_example.py").write_text("def test_ok():\n    assert True\n")
     return root
 
