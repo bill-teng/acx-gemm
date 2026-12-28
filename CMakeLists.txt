@@ -3,7 +3,7 @@ project(vp815 NONE)
 enable_testing()
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 find_program(VERILATOR verilator)
-# The tests and simulations import the acx module from build/host.
+# The tests and simulations import the acx module from the host folder of this build.
 set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
 set(ACX_PYTHON ON)
 add_subdirectory(host)
@@ -22,4 +22,5 @@ endfunction()
 dslx(dslx/smoke.x)
 add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
   SOURCES "${rtl}/smoke.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS smoke)
-add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
+  -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
