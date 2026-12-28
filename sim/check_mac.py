@@ -2,7 +2,7 @@ import random
 
 import cocotb
 from cocotb.triggers import Timer
-from contract import lane
+from contract import mac
 
 # Raw A and B bytes, scales, and accumulator
 DIRECTED = [
@@ -38,6 +38,6 @@ async def compare(dut):
         dut.b.value = int.from_bytes(b, "little")
         dut.sa.value, dut.sb.value, dut.acc.value = sa, sb, acc
         await Timer(1, unit="ns")
-        got, want = int(dut.out.value), lane(a, b, sa, sb, acc)
+        got, want = int(dut.out.value), mac(a, b, sa, sb, acc)
         assert got == want, (i, hex(acc), hex(got), hex(want))
         acc = got

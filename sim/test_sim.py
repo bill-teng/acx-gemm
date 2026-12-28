@@ -59,8 +59,8 @@ def test_smoke():
     run("smoke")
 
 
-def test_lane():
-    run("lane")
+def test_mac():
+    run("mac")
 
 
 def test_gemm(operator):
@@ -82,5 +82,5 @@ def test_tc():
 
 def test_vendor(operator):
     if not (BUILD / "sim" / "vendor.json").is_file():
-        pytest.skip("vendor lane not configured")
+        pytest.skip("vendor MAC not configured")
     run("vendor", plusargs=operator)

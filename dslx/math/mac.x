@@ -50,7 +50,7 @@ fn fp24_add(x: u24, y: u24) -> u24 {
     }
 }
 
-pub fn lane(a: uN[256], b: uN[256], sa: u8, sb: u8, acc: u24) -> u24 {
+pub fn mac(a: uN[256], b: uN[256], sa: u8, sb: u8, acc: u24) -> u24 {
     let sum = for (i, partial): (u32, s21) in u32:0..u32:32 {
         let x = (a >> (i * u32:8)) as s8;
         let y = (b >> (i * u32:8)) as s8;
@@ -70,25 +70,25 @@ pub fn lane(a: uN[256], b: uN[256], sa: u8, sb: u8, acc: u24) -> u24 {
 }
 
 #[test]
-fn lane_test() {
+fn mac_test() {
     let ones = uN[256]:0x4040404040404040404040404040404040404040404040404040404040404040;
     let neg = ones << u32:1;
-    assert_eq(lane(ones, ones, u8:127, u8:127, u24:0), u24:0x420000);
-    assert_eq(lane(neg, neg, u8:127, u8:127, u24:0), u24:0x430000);
-    assert_eq(lane(neg, ones, u8:127, u8:127, u24:0x428000), u24:0);
+    assert_eq(mac(ones, ones, u8:127, u8:127, u24:0), u24:0x420000);
+    assert_eq(mac(neg, neg, u8:127, u8:127, u24:0), u24:0x430000);
+    assert_eq(mac(neg, ones, u8:127, u8:127, u24:0x428000), u24:0);
     // 1 + 2^-16 and (1 + 2^-15) + 2^-16 select opposite tie directions.
     let one = uN[256]:64;
-    assert_eq(lane(one, one, u8:111, u8:127, u24:0x3f8000), u24:0x3f8000);
-    assert_eq(lane(one, one, u8:111, u8:127, u24:0x3f8001), u24:0x3f8002);
+    assert_eq(mac(one, one, u8:111, u8:127, u24:0x3f8000), u24:0x3f8000);
+    assert_eq(mac(one, one, u8:111, u8:127, u24:0x3f8001), u24:0x3f8002);
     // A dot of 65537 rounds to 65536. Adding 1 ties again. A fused
     // implementation would incorrectly return 65538.
     let five = uN[256]:0x0180808080;
-    assert_eq(lane(five, five, u8:133, u8:133, u24:0x3f8000), u24:0x478000);
-    assert_eq(lane(five, uN[256]:0x0380808080, u8:133, u8:133, u24:0), u24:0x478002);
+    assert_eq(mac(five, five, u8:133, u8:133, u24:0x3f8000), u24:0x478000);
+    assert_eq(mac(five, uN[256]:0x0380808080, u8:133, u8:133, u24:0), u24:0x478002);
     // One unit in the lowest place survives near cancellation.
-    assert_eq(lane(one, one, u8:127, u8:127, u24:0xbf8001), u24:0xb80000);
-    assert_eq(lane(one, one, u8:0, u8:127, u24:0), u24:0);
-    assert_eq(lane(one, one, u8:254, u8:128, u24:0), INF);
-    assert_eq(lane(one, one, u8:254, u8:128, u24:0xff8000), QNAN);
-    assert_eq(lane(one, one, u8:255, u8:127, u24:0), QNAN)
+    assert_eq(mac(one, one, u8:127, u8:127, u24:0xbf8001), u24:0xb80000);
+    assert_eq(mac(one, one, u8:0, u8:127, u24:0), u24:0);
+    assert_eq(mac(one, one, u8:254, u8:128, u24:0), INF);
+    assert_eq(mac(one, one, u8:254, u8:128, u24:0xff8000), QNAN);
+    assert_eq(mac(one, one, u8:255, u8:127, u24:0), QNAN)
 }

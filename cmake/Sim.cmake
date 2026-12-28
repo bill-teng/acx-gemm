@@ -40,10 +40,10 @@ function(_sim_json_array out)
   set(${out} "${arr}" PARENT_SCOPE)
 endfunction()
 
-# add_sim(NAME lane TOP lane MODULE check_lane RTL_DIR ${CMAKE_BINARY_DIR}/rtl
+# add_sim(NAME mac TOP mac MODULE check_mac RTL_DIR ${CMAKE_BINARY_DIR}/rtl
 #   SOURCES a.v b.v [VERILATOR_ARGS ...] [INCLUDE_DIRS ...] [ENV K=V ...]
-#   [TARGET_DEPENDS producer ...] [DEPENDS file ...] [TEST test_lane]
-#   [TARGET sim_lane] [NO_TEST] [WAVES] [EXCLUDE_FROM_ALL])
+#   [TARGET_DEPENDS producer ...] [DEPENDS file ...] [TEST test_mac]
+#   [TARGET sim_mac] [NO_TEST] [WAVES] [EXCLUDE_FROM_ALL])
 #
 # The build writes sim/<NAME>.json, and pytest reads it to run the simulation
 # without recompiling. VERILATOR_ARGS apply only when SIM is verilator; use
