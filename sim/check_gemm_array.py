@@ -38,7 +38,7 @@ async def ports(d):
         for count in (1, 2, 4, 8, 16):
             if count > len(d.start):
                 break
-            parts = acx.gemm.command(*size).split(count)
+            parts = acx.gemm_descriptor(*size, decode).split(count)
             if len(parts) != count:
                 continue
             for stalls in (False, True):

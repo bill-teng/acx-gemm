@@ -2,15 +2,8 @@ module gemm(
     input wire clk,
 @GEMM_MLP_CLK_PORT@    input wire rst,
     input wire start,
-    input wire decode,
-    input wire [31:0] m,
-    input wire [31:0] n,
-    input wire [31:0] k,
-    input wire [63:0] a_base,
-    input wire [63:0] b_base,
-    input wire [63:0] sa_base,
-    input wire [63:0] sb_base,
-    input wire [63:0] c_base,
+    input wire [63:0] queue_base,
+    input wire [31:0] count,
     input wire arready,
     input wire rvalid,
     input wire [255:0] rdata,
@@ -57,7 +50,7 @@ module gemm(
   wire [23:0] result;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
 @GEMM_LANE_INST@
-  engine control(.state(state), .cmd({start, decode, m, n, k, a_base, b_base, sa_base, sb_base, c_base}), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
+  engine control(.state(state), .cmd({start, queue_base, count}), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
     .result(result), @GEMM_RESULT_VALID@ .out({next_state, {ready, done, error, arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}@GEMM_OUT_EXTRA@}));
   assign arsize = 3'd5;
   assign awsize = 3'd5;

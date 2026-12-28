@@ -1,7 +1,14 @@
 type Beat = uN[256];
 
+// Runs `count` descriptors, which lie next to each other from the address `queue_base`.
 pub struct Command {
     start: bool,
+    queue_base: u64,
+    count: u32,
+}
+
+// The operands of one descriptor. host/gemm.hpp defines the format in memory.
+pub struct Job {
     decode: bool,
     m: u32, n: u32, k: u32,
     a_base: u64, b_base: u64, sa_base: u64, sb_base: u64, c_base: u64,
@@ -44,6 +51,11 @@ const RESPONSE = u4:5;
 const DONE = u4:6;
 const ERROR = u4:7;
 const DRAIN = u4:8;
+const FETCH = u4:9;
+const LOAD = u4:10;
+
+const GEMM = u32:1;
+const DESCRIPTOR_BYTES = u64:64;
 
 const COMMON_SCALE = u3:0;
 const FIRST_SCALE = u3:1;
@@ -56,7 +68,7 @@ const SECOND = u3:5;
 // Padded to 4096 bits to match gemm.v.in's state register.
 pub struct State {
     a: Beat, b: Beat, sa: u8, sb: u8, acc: u24,
-    cfg: Command,
+    cfg: Job,
     outer: u32, inner: u32, block: u32,
     common_addr: u64, unique_addr: u64, common_scale_addr: u64, unique_scale_addr: u64,
     c_origin: u64, c_addr: u64,
@@ -67,26 +79,51 @@ pub struct State {
     pending: bool, pending_second: bool, beat1: bool, two_beats: bool,
     write_second: bool, split: bool, submitted: bool,
     aw_done: bool, w_done: bool,
-    pad: uN[1302],
+    queue_base: u64, count: u32,
+    pad: uN[1207],
 }
+const_assert!(bit_count<State>() == u32:4096);
 
-fn blocks(c: Command) -> u32 { ((c.k - u32:1) >> u32:5) + u32:1 }
-fn stride(c: Command) -> u64 { (blocks(c) as u64) << u32:5 }
-fn scale_stride(c: Command) -> u64 { ((blocks(c) as u64) + u64:31) & !u64:31 }
-fn inner_count(c: Command) -> u32 { if c.decode { c.n } else { c.m } }
-fn outer_count(c: Command) -> u32 { if c.decode { c.m } else { c.n } }
+fn blocks(c: Job) -> u32 { ((c.k - u32:1) >> u32:5) + u32:1 }
+fn stride(c: Job) -> u64 { (blocks(c) as u64) << u32:5 }
+fn scale_stride(c: Job) -> u64 { ((blocks(c) as u64) + u64:31) & !u64:31 }
+fn inner_count(c: Job) -> u32 { if c.decode { c.n } else { c.m } }
+fn outer_count(c: Job) -> u32 { if c.decode { c.m } else { c.n } }
 fn has_second(s: State) -> bool { s.inner + u32:1 < inner_count(s.cfg) }
-fn row_bytes(c: Command) -> u64 { (c.n as u64) * u64:3 }
-fn c_step(c: Command) -> u64 { if c.decode { u64:3 } else { row_bytes(c) } }
+fn row_bytes(c: Job) -> u64 { (c.n as u64) * u64:3 }
+fn c_step(c: Job) -> u64 { if c.decode { u64:3 } else { row_bytes(c) } }
 fn c_offset(s: State) -> u64 {
     if s.write_second { s.c_addr + c_step(s.cfg) } else { s.c_addr }
 }
 
-fn begin_command<TC: bool>(c: Command) -> State {
+// Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
+fn fetch<TC: bool>(queue_base: u64, count: u32) -> State {
+    let dc_ok = !TC || ((queue_base >> u32:40) == u64:0);
+    let valid = (count != u32:0) && ((queue_base as u6) == u6:0) && dc_ok;
+    State { phase: if valid { FETCH } else { ERROR }, queue_base, count, ..zero!<State>() }
+}
+
+// Decodes a descriptor from its two beats and starts the job.
+fn begin_job<TC: bool>(s: State, low: Beat, high: Beat) -> State {
+    let kernel = low as u32;
+    let decode = (low >> u32:32) as u32;
+    let reserved = (low >> u32:160) as u32;
+    let c = Job {
+        decode: decode as bool,
+        m: (low >> u32:64) as u32,
+        n: (low >> u32:96) as u32,
+        k: (low >> u32:128) as u32,
+        a_base: (low >> u32:192) as u64,
+        b_base: high as u64,
+        sa_base: (high >> u32:64) as u64,
+        sb_base: (high >> u32:128) as u64,
+        c_base: (high >> u32:192) as u64,
+    };
     let base_bits = c.a_base | c.b_base | c.sa_base | c.sb_base | c.c_base;
     let dc_bases = c.a_base | c.sa_base | c.sb_base | c.c_base;
     let dc_ok = !TC || ((dc_bases >> u32:40) == u64:0);
-    let valid = (c.m != u32:0) && (c.n != u32:0) && (c.k != u32:0) &&
+    let valid = (kernel == GEMM) && (decode <= u32:1) && (reserved == u32:0) &&
+                (c.m != u32:0) && (c.n != u32:0) && (c.k != u32:0) &&
                 ((base_bits as u5) == u5:0) && dc_ok;
     State {
         phase: if valid { REQUEST } else { ERROR },
@@ -96,6 +133,7 @@ fn begin_command<TC: bool>(c: Command) -> State {
         common_scale_addr: if c.decode { c.sa_base } else { c.sb_base },
         unique_scale_addr: if c.decode { c.sb_base } else { c.sa_base },
         c_origin: c.c_base, c_addr: c.c_base,
+        queue_base: s.queue_base, count: s.count,
         ..zero!<State>()
     }
 }
@@ -270,8 +308,10 @@ fn step<CLOCKED: bool, TC: bool>(
 
     let (w_addr, w_data, w_strb, _) = write_lane(st1);
     let need_lane_free = st1.phase == RECEIVE && (st1.stream == FIRST || st1.stream == SECOND);
-    let rready = (st1.phase == RECEIVE && (!need_lane_free || !st1.pending)) || st1.phase == DRAIN;
-    let arvalid = st1.phase == REQUEST;
+    let rready = (st1.phase == RECEIVE && (!need_lane_free || !st1.pending)) ||
+                 st1.phase == DRAIN || st1.phase == LOAD;
+    let fetching = st1.phase == FETCH;
+    let arvalid = st1.phase == REQUEST || fetching;
     let awvalid = st1.phase == WRITE && !st1.aw_done;
     let wvalid = st1.phase == WRITE && !st1.w_done;
     let bready = st1.phase == RESPONSE;
@@ -284,8 +324,8 @@ fn step<CLOCKED: bool, TC: bool>(
         done: st1.phase == DONE || failed,
         error: failed,
         arvalid,
-        araddr: if arvalid { read_addr(st1) } else { u64:0 },
-        arlen: if arvalid && read_is_two_beats(st1) { u8:1 } else { u8:0 },
+        araddr: if fetching { st1.queue_base } else if arvalid { read_addr(st1) } else { u64:0 },
+        arlen: if fetching || (arvalid && read_is_two_beats(st1)) { u8:1 } else { u8:0 },
         rready,
         awvalid,
         awaddr: if awvalid { w_addr } else { u64:0 },
@@ -296,7 +336,19 @@ fn step<CLOCKED: bool, TC: bool>(
     };
 
     let next = match st1.phase {
-        IDLE => if cmd.start { begin_command<TC>(cmd) } else { st1 },
+        IDLE => if cmd.start { fetch<TC>(cmd.queue_base, cmd.count) } else { st1 },
+        FETCH => if bus.arready { State { phase: LOAD, ..st1 } } else { st1 },
+        LOAD => {
+            if !bus.rvalid {
+                st1
+            } else if bus.rresp != u2:0 || bus.rlast != st1.beat1 {
+                State { phase: if bus.rlast { ERROR } else { DRAIN }, ..st1 }
+            } else if !st1.beat1 {
+                State { common0: bus.rdata, beat1: true, ..st1 }
+            } else {
+                begin_job<TC>(st1, st1.common0, bus.rdata)
+            }
+        },
         REQUEST => if bus.arready {
             State { phase: RECEIVE, two_beats: read_is_two_beats(st1), beat1: false, ..st1 }
         } else { st1 },
@@ -356,12 +408,17 @@ fn step<CLOCKED: bool, TC: bool>(
         },
         RESPONSE => if !bus.bvalid { st1 }
                     else if bus.bresp != u2:0 { State { phase: ERROR, ..st1 } }
-                    else { after_write(st1) },
+                    else {
+                        let st2 = after_write(st1);
+                        if st2.phase == DONE && st1.count > u32:1 {
+                            fetch<TC>(st1.queue_base + DESCRIPTOR_BYTES, st1.count - u32:1)
+                        } else { st2 }
+                    },
         DRAIN => if bus.rvalid && bus.rlast { State { phase: ERROR, ..st1 } } else { st1 },
         _ => if !cmd.start && !st1.pending { zero!<State>() } else { st1 },
     };
 
-    (next, bus_out, launch, arvalid && read_is_weight(st1))
+    (next, bus_out, launch, st1.phase == REQUEST && read_is_weight(st1))
 }
 
 pub fn engine(state: State, cmd: Command, bus: BusIn, result: u24) -> (State, BusOut) {
@@ -394,21 +451,96 @@ fn test_error_waits_for_pending_lane() {
     assert_eq((bus.ready, bus.done, bus.error), (false, true, true));
 }
 
+// Each field of this descriptor has a different value.
+const LOW = u32:0x22 ++ u32:0x2220 ++ u32:0 ++ u32:97 ++ u32:11 ++ u32:3 ++ u32:1 ++ GEMM;
+const HIGH = u64:0x60 ++ u64:0x80 ++ u64:0xa0 ++ u64:0xc0;
+
+fn tc_step(s: State, cmd: Command, bus: BusIn) -> (State, BusOut, bool, bool) {
+    tc_engine(s, cmd, bus, u24:0, false)
+}
+
+fn load(low: Beat, high: Beat) -> State {
+    let first = BusIn { rvalid: true, rdata: low, ..zero!<BusIn>() };
+    let last = BusIn { rvalid: true, rdata: high, rlast: true, ..zero!<BusIn>() };
+    let s = State { phase: LOAD, queue_base: u64:64, count: u32:2, ..zero!<State>() };
+    let (s, _, _, _) = tc_step(s, zero!<Command>(), first);
+    let (s, _, _, _) = tc_step(s, zero!<Command>(), last);
+    s
+}
+
 #[test]
-fn test_rejects_unaligned_and_high_dc_addr() {
-    let bad = Command { start: true, m: u32:1, n: u32:1, k: u32:32, a_base: u64:1, ..zero!<Command>() };
-    let (s, _, _, _) = tc_engine(zero!<State>(), bad, zero!<BusIn>(), u24:0, false);
+fn test_fetches_descriptor_from_ddr() {
+    let cmd = Command { start: true, queue_base: u64:64, count: u32:2 };
+    let (s, _, _, _) = tc_step(zero!<State>(), cmd, zero!<BusIn>());
+    let ready = BusIn { arready: true, ..zero!<BusIn>() };
+    let (s, bus, _, weight) = tc_step(s, zero!<Command>(), ready);
+    assert_eq((bus.arvalid, bus.araddr, bus.arlen), (true, u64:64, u8:1));
+    assert_eq(weight, false);
+    assert_eq(s.phase, LOAD);
+
+    let s = load(LOW, HIGH);
+    assert_eq((s.phase, s.queue_base, s.count), (REQUEST, u64:64, u32:2));
+    assert_eq(s.cfg, Job {
+        decode: true, m: u32:3, n: u32:11, k: u32:97, a_base: u64:0x2200002220,
+        b_base: u64:0xc0, sa_base: u64:0xa0, sb_base: u64:0x80, c_base: u64:0x60,
+    });
+}
+
+#[test]
+fn test_queue_advances_until_the_last_job() {
+    let job = Job { m: u32:1, n: u32:1, k: u32:1, ..zero!<Job>() };
+    let last_write = State {
+        phase: RESPONSE, cfg: job, queue_base: u64:64, count: u32:2, ..zero!<State>()
+    };
+    let ok = BusIn { bvalid: true, ..zero!<BusIn>() };
+    let (s, _, _, _) = tc_step(last_write, zero!<Command>(), ok);
+    assert_eq(s, State { phase: FETCH, queue_base: u64:128, count: u32:1, ..zero!<State>() });
+    let (s, _, _, _) = tc_step(State { count: u32:1, ..last_write }, zero!<Command>(), ok);
+    assert_eq(s.phase, DONE);
+
+    let failed = BusIn { bresp: u2:2, ..ok };
+    let (s, _, _, _) = tc_step(last_write, zero!<Command>(), failed);
+    let (s, bus, _, _) = tc_step(s, zero!<Command>(), zero!<BusIn>());
+    assert_eq((bus.done, bus.error), (true, true));
+    assert_eq(s, zero!<State>());
+}
+
+fn start(queue_base: u64, count: u32) -> u4 {
+    let cmd = Command { start: true, queue_base, count };
+    let (s, _, _, _) = tc_step(zero!<State>(), cmd, zero!<BusIn>());
+    s.phase
+}
+
+#[test]
+fn test_rejects_bad_queues() {
+    assert_eq(start(u64:64, u32:0), ERROR);
+    assert_eq(start(u64:32, u32:1), ERROR);
+    assert_eq(start(u64:1 << u32:40, u32:1), ERROR);
+    // Only TC engines limit the address.
+    let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
+    let (s, _, _) = scheduled(zero!<State>(), cmd, zero!<BusIn>(), u24:0, false);
+    assert_eq(s.phase, FETCH);
+}
+
+#[test]
+fn test_rejects_bad_descriptors() {
+    assert_eq(load(LOW ^ Beat:1, HIGH).phase, ERROR);  // Kernel
+    assert_eq(load(LOW | (Beat:2 << u32:32), HIGH).phase, ERROR);  // Decode
+    assert_eq(load(LOW & !(Beat:0xffffffff << u32:64), HIGH).phase, ERROR);  // M
+    assert_eq(load(LOW & !(Beat:0xffffffff << u32:96), HIGH).phase, ERROR);  // N
+    assert_eq(load(LOW & !(Beat:0xffffffff << u32:128), HIGH).phase, ERROR);  // K
+    assert_eq(load(LOW | (Beat:1 << u32:160), HIGH).phase, ERROR);  // Reserved
+    assert_eq(load(LOW | (Beat:1 << u32:192), HIGH).phase, ERROR);  // Unaligned A
+    assert_eq(load(LOW | (Beat:1 << u32:232), HIGH).phase, ERROR);  // A beyond DDR4
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:40)).phase, REQUEST);  // B is not in DDR4
+}
+
+#[test]
+fn test_fetch_error_drains_the_burst() {
+    let s = State { phase: LOAD, queue_base: u64:64, count: u32:1, ..zero!<State>() };
+    let bad = BusIn { rvalid: true, rresp: u2:2, ..zero!<BusIn>() };
+    let (s, _, _, _) = tc_step(s, zero!<Command>(), bad);
+    assert_eq(s.phase, DRAIN);
+    let (s, _, _, _) = tc_step(s, zero!<Command>(), BusIn { rlast: true, ..bad });
     assert_eq(s.phase, ERROR);
-
-    let high_dc = Command {
-        start: true, m: u32:1, n: u32:1, k: u32:32, a_base: u64:1 << u32:40, ..zero!<Command>()
-    };
-    let (st2, _, _, _) = tc_engine(zero!<State>(), high_dc, zero!<BusIn>(), u24:0, false);
-    assert_eq(st2.phase, ERROR);
-
-    let high_b = Command {
-        start: true, m: u32:1, n: u32:1, k: u32:32, b_base: u64:1 << u32:40, ..zero!<Command>()
-    };
-    let (st3, _, _, _) = tc_engine(zero!<State>(), high_b, zero!<BusIn>(), u24:0, false);
-    assert_eq(st3.phase, REQUEST);
 }
