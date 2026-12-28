@@ -151,7 +151,9 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
-Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [acx::split](host/gemm.hpp) partitions work across ports while preserving aligned C offsets.
+Each engine runs a queue of [descriptors](#descriptors). Raise `start` while `ready` is high, with the queue's 64-byte-aligned address on `queue_base` and the number of descriptors on `count`. The engine reads each descriptor as one two-beat burst and runs the jobs in order, then pulses `done` after the last. To spread a job over an array, point slot i at descriptor i of `split` with a `count` of 1.
+
+The engine stops at the first failure and pulses `done` with `error`. It rejects a zero `count`, a misaligned queue, an unknown `kernel`, a `decode` above 1, a nonzero `reserved` field, a zero dimension and a base that is not 32-byte aligned. Failed AXI responses are also errors. Results of earlier descriptors and partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow. [acx::split](host/gemm.hpp) partitions work across ports while preserving aligned C offsets.
 
 | Base | Storage order | Stride in bytes |
 |---|---|---|

@@ -5,6 +5,7 @@ import os
 import random
 from pathlib import Path
 
+import acx
 import cocotb
 import cocotb.clock
 import torch
@@ -15,6 +16,10 @@ from reference import gemm, quantize
 AXI_SIZE = 5
 BEAT_BYTES = 1 << AXI_SIZE
 BURST_BOUNDARY = 4096
+# The queue starts at QUEUE and the operands at OPERANDS.
+DESCRIPTOR_BYTES = 64
+QUEUE = 64
+OPERANDS = 4064
 STALL_PROBABILITY = 0.35
 
 
@@ -136,7 +141,12 @@ async def tick(d):
     await Timer(1, unit="ns")
 
 
-async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
+async def execute(d, size, decode, stalls, fault="", seed=815, sample=False, parts=1):
+    """Queue a job as `parts` descriptors, serve the engine's memory and check C.
+
+    A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
+    a zeroed "descriptor" after the job.
+    """
     m, n, k = size
     rng = random.Random(seed)
     gen = torch.Generator().manual_seed(seed)
@@ -146,10 +156,11 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
     )
     a, sa = inputs(rows, k, gen)
     b, sb = inputs(cols, k, gen)
-    address = 4064
+    address = OPERANDS
     regions = []
+    bases = []
     for name, data in zip(("a", "b", "sa", "sb"), (a, b, sa, sb)):
-        getattr(d, name + "_base").value = address
+        bases.append(address)
         regions.append((address, data))
         address += (
             len(data)
@@ -158,9 +169,15 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         )
     base = address
     memory = bytearray([0xA5]) * (3 * rows * cols + 32)
-    d.c_base.value = base
-    d.m.value, d.n.value, d.k.value = m, n, k
-    d.decode.value = decode
+    job = acx.gemm_descriptor(m, n, k, decode, *bases, base)
+    queue = b"".join(map(bytes, job.split(parts)))
+    assert len(queue) == parts * DESCRIPTOR_BYTES
+    if fault == "descriptor":
+        queue += bytes(DESCRIPTOR_BYTES)
+    assert QUEUE + len(queue) <= OPERANDS
+    regions.append((QUEUE, queue))
+    d.queue_base.value = QUEUE
+    d.count.value = len(queue) // DESCRIPTOR_BYTES
     assert d.ready.value
     d.start.value = 1
     await tick(d)
@@ -182,7 +199,8 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
         sending = sending or (bool(reads) and allow())
         d.rvalid.value = sending
         d.rlast.value = len(reads) == 1
-        d.rresp.value = 2 if fault == "read" else 0
+        source = "fetch" if reads and reads[0] < OPERANDS else "read"
+        d.rresp.value = 2 if fault == source else 0
         if sending:
             addr = reads[0]
             data = next(
@@ -263,7 +281,7 @@ async def execute(d, size, decode, stalls, fault="", seed=815, sample=False):
             break
     else:
         raise AssertionError(f"timeout {size} decode={decode}")
-    if fault:
+    if fault in ("fetch", "read", "write"):
         return
     assert all(writes) and memory[-32:] == bytes([0xA5]) * 32
     got_words = [
@@ -338,18 +356,7 @@ async def regression(d):
     d.clk.value = 0
     if hasattr(d, "mlp_clk"):
         d.mlp_clk.value = 0
-    for pin in (
-        "m",
-        "n",
-        "k",
-        "a_base",
-        "b_base",
-        "sa_base",
-        "sb_base",
-        "c_base",
-        "decode",
-    ):
-        getattr(d, pin).value = 0
+    d.queue_base.value = d.count.value = 0
     d.rst.value = 1
     await tick(d)
     d.rst.value = 0
@@ -374,15 +381,13 @@ async def regression(d):
         await cocotb.triggers.Combine(*jobs)
         # Equal work per run with independent memory banks. A batch of descriptors
         # completes when the last port returns. No shared-NoC timing is assumed.
-        import acx
-
         records = []
         for decode in (False, True):
             size = shapes(1 if decode else 4)["linear.state_read"]
             for count in (1, 2, 4, 8, 16):
                 if count > len(d.start):
                     break
-                parts = acx.gemm.command(*size).split(count)
+                parts = acx.gemm_descriptor(*size, decode).split(count)
                 if len(parts) != count:
                     continue
                 for stalls in (False, True):
@@ -414,19 +419,8 @@ async def regression(d):
             json.dumps(records, indent=2) + "\n"
         )
         return
-    # Reject invalid descriptors without issuing bus traffic.
-    for pin in (
-        "m",
-        "n",
-        "k",
-        "a_base",
-        "b_base",
-        "sa_base",
-        "sb_base",
-        "c_base",
-        "decode",
-    ):
-        getattr(d, pin).value = 0
+    # A count of zero must not reach the bus.
+    d.queue_base.value = d.count.value = 0
     d.start.value = 1
     await tick(d)
     assert (
@@ -434,8 +428,12 @@ async def regression(d):
     )
     d.start.value = 0
     await tick(d)
-    for fault in ("read", "write"):
+    for fault in ("fetch", "read", "write", "descriptor"):
         await execute(d, (1, 1, 32), True, True, fault)
+    # One engine must compute the same C from a split job as from a whole one.
+    for size, decode in (((1, 96, 65), True), ((5, 32, 33), False)):
+        for stalls in (False, True):
+            await execute(d, size, decode, stalls, parts=3)
     cases = [
         ("tail", (3, 11, 97), False),
         ("scale_boundary", (1, 3, 1057), True),
