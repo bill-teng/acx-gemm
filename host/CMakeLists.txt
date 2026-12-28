@@ -4,7 +4,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(acx STATIC acx.cpp gemm.cpp software.cpp)
+add_library(acx STATIC acx.cpp gemm.cpp)
 target_compile_features(acx PUBLIC cxx_std_20)
 target_compile_options(acx PRIVATE -Wall -Wextra)
 target_include_directories(acx PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
