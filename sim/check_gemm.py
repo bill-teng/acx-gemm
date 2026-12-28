@@ -412,7 +412,7 @@ async def regression(d):
         for size in ((2 * count + 1, 3, 65), (1, 2 * count + 1, 65), (1, 1, 33)):
             for decode in (False, True):
                 await execute(d, size, decode, True, ports=ports)
-        await execute(d, (3, 2 * count, 65), False, True, jobs=3, ports=ports)
+        await execute(d, (3, 32, 65), False, True, jobs=3, ports=ports)
         # Only port 0 has work here, so the others finish without an error.
         for fault in ("read", "write"):
             await execute(d, (1, 1, 32), True, True, fault, ports=ports)

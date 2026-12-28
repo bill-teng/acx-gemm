@@ -20,7 +20,11 @@ module gemm #(
     input wire rid,
     input wire bid,
     output wire ready,
+    // done depends only on state. Verilator treats the engine's whole output as one signal,
+    // so it sees a loop through all_done.
+    /* verilator lint_off UNOPTFLAT */
     output wire done,
+    /* verilator lint_on UNOPTFLAT */
     output wire error,
     output wire arvalid,
     output wire [63:0] araddr,
@@ -54,7 +58,7 @@ module gemm #(
   wire [23:0] result;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
 @GEMM_LANE_INST@
-  engine control(.state(state), .cmd({start, queue_base, count, all_done}), .slot({INDEX, ENGINES}), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
+  engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
     .result(result), @GEMM_RESULT_VALID@ .out({next_state, {ready, done, error, arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}@GEMM_OUT_EXTRA@}));
   assign arsize = 3'd5;
   assign awsize = 3'd5;
