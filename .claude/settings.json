@@ -5,9 +5,15 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/stop_hook.py\" claude",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && .venv/bin/tox -q >&2 || exit 2",
             "timeout": 180,
-            "statusMessage": "Running repository checks with tox"
+            "statusMessage": "Checking Python lint, formatting, and tests with tox"
+          },
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && .venv/bin/tox -q -e aislop >&2 || exit 2",
+            "timeout": 180,
+            "statusMessage": "Checking changed files with aislop"
           }
         ]
       }

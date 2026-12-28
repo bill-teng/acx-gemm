@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ../tools/stop_hook.py agy",
+        "command": "grep NO_TOOL_CALL | grep -vq '\"lastUserInput\":\"/plan' && ! out=$(../.venv/bin/tox -c .. -q -e check,aislop 2>&1) && printf '%s' \"$out\" | jq -Rs '{decision: \"continue\", reason: .}' || echo '{}'",
         "timeout": 180
       }
     ]
