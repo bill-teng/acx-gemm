@@ -37,7 +37,9 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
         results_xml=str(results),
         # The simulator embeds its own Python, which needs the import path.
         extra_env={
-            "PYTHONPATH": os.pathsep.join([str(ROOT / "sim"), str(ROOT), *sys.path])
+            "PYTHONPATH": os.pathsep.join(
+                [str(build / "host"), str(ROOT / "sim"), str(ROOT), *sys.path]
+            )
         },
     )
 

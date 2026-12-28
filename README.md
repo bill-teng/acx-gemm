@@ -67,6 +67,8 @@ A descriptor programs a kernel at runtime. The host writes descriptors to a queu
 [Command and memory layout](#command-and-memory-layout) describes the operands. `split` partitions a job into one descriptor per engine.
 
 ```cpp
+#include <span>
+
 #include "gemm.hpp"
 
 const acx::gemm_descriptor job{.decode = 1, .m = 1, .n = 4096, .k = 8192,
@@ -84,7 +86,7 @@ job = acx.gemm_descriptor(1, 4096, 8192, True, a, b, sa, sb, c)
 queue = b"".join(map(bytes, job.split(32)))
 ```
 
-To add a kernel, define its 64-byte descriptor in a new header with an unused `kernel` value, and bind it in [python.cpp](host/python.cpp). To use the headers from another CMake project, add `host` with `add_subdirectory` and link the `acx` target.
+To add a kernel, define its 64-byte descriptor in a new header with an unused `kernel` value, bind it in [python.cpp](host/python.cpp), and make the engine run it. The engine rejects every `kernel` value that it does not know. To use the headers from another CMake project, add `host` with `add_subdirectory` and link the `acx` target.
 
 ## TC32 memory topology
 
@@ -177,7 +179,7 @@ python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 
 
 After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `LANE_STAGES`, and are off for other settings and for vendor lanes. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `LANE_STAGES`, and are off for other settings and for vendor lanes. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
 
 The port scaling cases use independent banks, partition sizes from `split`, and per-port synthetic inputs. They do not reconstruct one shared matrix across ports. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 

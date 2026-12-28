@@ -50,7 +50,6 @@ async def run(d, decode, k, seed):
         "sb_base": [addr_sb + i * len(sb) // CORES for i in range(CORES)],
         "c_base": [addr_c + i * stride for i in range(CORES)],
     }
-    # Each core runs one descriptor.
     queue = b"".join(
         bytes(acx.gemm_descriptor(m, n, k, decode, **dict(zip(bases, core))))
         for core in zip(*bases.values())
@@ -247,13 +246,16 @@ async def tc_array(d):
     await tick(d)
     d.rst.value = 0
     await tick(d)
-    # A nonrepresentable direct address must never wrap into another tensor.
-    d.start.value = 1
-    d.queue_base.value = 1 << 40
-    d.count.value = 1
-    await tick(d)
-    assert int(d.error.value) == 1 and not int(d.dc_arvalid.value)
-    d.start.value = 0
-    await tick(d)
+    # Each core rejects its own empty queue, or its own address beyond DDR4, which
+    # must never wrap into another tensor. The other cores get valid inputs.
+    for i in range(CORES):
+        for queue_base, count in ((1 << 40, 1), (0, 0)):
+            d.start.value = 1 << i
+            d.queue_base.value = queue_base << (i * 64)
+            d.count.value = pack([count if j == i else 1 for j in range(CORES)], 32)
+            await tick(d)
+            assert int(d.error.value) == 1 << i and not int(d.dc_arvalid.value)
+            d.start.value = 0
+            await tick(d)
     await run(d, False, 97, 815)
     await run(d, True, 128, 816)
