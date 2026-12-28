@@ -1,4 +1,4 @@
-"""Scalar model of the README's lane arithmetic, using only Python integers."""
+"""Scalar model of the README's MAC arithmetic, using only Python integers."""
 
 NAN = 0x7FC000
 INF = 0x7F8000
@@ -46,7 +46,7 @@ def _add(x: int, y: int) -> int:
     return _pack(total, -BIAS - FRACTION_BITS)
 
 
-def lane(a: bytes, b: bytes, sa: int, sb: int, acc: int) -> int:
+def mac(a: bytes, b: bytes, sa: int, sb: int, acc: int) -> int:
     """Return the FP24 word for one 32-element block added to the accumulator."""
     if NAN_SCALE in (sa, sb):
         return NAN

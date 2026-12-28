@@ -40,8 +40,8 @@ def test_smoke(build):
     run(build, "smoke")
 
 
-def test_lane(build):
-    run(build, "lane")
+def test_mac(build):
+    run(build, "mac")
 
 
 def test_gemm(build, operator):
@@ -63,5 +63,5 @@ def test_tc(build):
 
 def test_vendor(build, operator):
     if not (build / "sim" / "vendor.json").is_file():
-        pytest.skip("vendor lane not configured")
+        pytest.skip("vendor MAC not configured")
     run(build, "vendor", plusargs=operator)
