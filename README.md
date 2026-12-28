@@ -32,7 +32,7 @@ Install [aislop](https://github.com/scanaislop/aislop) once with Node.js 20 or n
 npm install -g aislop@0.25.1
 ```
 
-Review [both Stop commands](.codex/hooks.json) in `/hooks` before trusting them. Tox runs the Python checks. Aislop checks files changed since `HEAD` against its default quality gate with telemetry disabled. Either command requests another correction pass on failure.
+Review [both Stop commands](.codex/hooks.json) in `/hooks` before trusting them. Tox runs the Python checks. Aislop checks files changed since `HEAD` with telemetry disabled. It fails on a score below [85](.aislop/config.yml) or any error-severity finding. Either command requests another correction pass on failure.
 
 To reproduce the second check from the repository root, run `AISLOP_NO_TELEMETRY=1 aislop ci --changes --human`.
 
