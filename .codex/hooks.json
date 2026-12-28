@@ -5,9 +5,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -B \"$(git rev-parse --show-toplevel)/scripts/codex_stop.py\"",
-            "timeout": 60,
-            "statusMessage": "Checking Python lint, formatting, and fast GEMM tests"
+            "command": "cd \"$(git rev-parse --show-toplevel)\" || exit 1; out=$(.venv/bin/cmake --build build/check --target check 2>&1) || jq --arg msg \"$out\" 'if .stop_hook_active then {systemMessage: $msg} else $msg | halt_error(2) end'",
+            "timeout": 180,
+            "statusMessage": "Running the CMake check target"
           }
         ]
       }

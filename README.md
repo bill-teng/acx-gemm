@@ -2,6 +2,20 @@
 
 This project computes C = A × B with MXINT8 inputs and packed FP24 outputs. A single generated design accepts runtime M, N, K and prefill or decode commands. The release includes RTL simulation and an AC7t1500 synthesis handoff. Physical MLP mapping, board bandwidth, and timing remain unverified.
 
+## Run the Python checks
+
+From the repository root, use uv to prepare the local tools. Skip the first command if you already have a Python 3.12 environment in `.venv`.
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python cmake==4.5.1 ruff==0.17.8 pytest==9.2.0
+.venv/bin/cmake -S cmake/check -B build/check
+```
+
+Run `.venv/bin/cmake --build build/check --target check` to check lint, formatting, and the Python tests under `tests/`. This target works without the FPGA toolchain. Install any dependencies required by your branch's tests in the same environment.
+
+The Codex Stop hook invokes the same target. Install `jq` on your PATH and review the project hook in `/hooks`. If checks fail, Codex gets one correction pass. The hook reports remaining failures without requesting another pass.
+
 ## TC32 memory topology
 
 The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS dot lane with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
