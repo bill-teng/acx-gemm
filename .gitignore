@@ -6,4 +6,3 @@ __pycache__/
 *.xml
 .DS_Store
 .ruff_cache/
-uv.lock
