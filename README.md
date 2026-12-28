@@ -8,9 +8,11 @@ From the repository root, use uv to prepare the local tools. Skip the first comm
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python cmake==4.5.1 ruff==0.17.8 pytest==9.2.0
+uv pip install --python .venv/bin/python --group lint --group sim
 .venv/bin/cmake -S cmake/check -B build/check
 ```
+
+[pyproject.toml](pyproject.toml) is the only dependency list. The `lint` group holds ruff and the `sim` group holds cmake, cocotb, pytest, numpy and torch. This install reads `pyproject.toml` directly and writes no `uv.lock`.
 
 Run `.venv/bin/cmake --build build/check --target check` to check lint, formatting, and the Python tests under `tests/`. This target works without the FPGA toolchain. Install any dependencies required by your branch's tests in the same environment.
 
@@ -41,7 +43,7 @@ Use Python 3.12, uv, a C++ compiler, GNU Make, and Verilator. On the tested Appl
 ```sh
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-uv pip install -r requirements.lock
+uv pip install --group lint --group sim
 cmake --preset sim
 cmake --build --preset sim
 ctest --preset sim
@@ -49,7 +51,7 @@ python bench/report.py build
 python -m bench.sweep > build/bounds.csv
 ```
 
-The lock records the tested Mac packages. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. For an offline build supply `-DXLS_BIN=/absolute/tool/directory` with ir_converter_main, opt_main, codegen_main and dslx_interpreter_main. The project does not require a Bazel source build.
+[pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. For an offline build supply `-DXLS_BIN=/absolute/tool/directory` with ir_converter_main, opt_main, codegen_main and dslx_interpreter_main. The project does not require a Bazel source build.
 
 The build emits plain Verilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [lane.x](dslx/math/lane.x) and [engine.x](dslx/core/engine.x).
 
