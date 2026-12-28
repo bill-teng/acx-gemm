@@ -63,3 +63,36 @@ def float_to_fp24(values: torch.Tensor) -> torch.Tensor:
     out = torch.where(torch.isinf(x), sign | INF, out)
     out = torch.where(torch.isnan(x), NAN, out)
     return out
+
+
+def _round_fp24(x: torch.Tensor) -> torch.Tensor:
+    """Round float64 values to FP24 precision and range, flushing subnormals to +0."""
+    fraction, exponent = torch.frexp(x)
+    y = torch.ldexp((fraction * 2**16).round(), exponent - 16)
+    y = torch.where(y.abs() < 2.0**-126, 0.0, y)
+    y = torch.where(
+        y.abs() >= 2.0**128, torch.copysign(torch.full_like(y, torch.inf), y), y
+    )
+    return torch.where(torch.isfinite(x), y, x)
+
+
+def gemm(
+    a: torch.Tensor, sa: torch.Tensor, b: torch.Tensor, sb: torch.Tensor
+) -> torch.Tensor:
+    """Multiply packed MXINT8 A and transposed B into raw FP24 words [M, N].
+
+    This follows the hardware bit for bit. Each 32-element block is reduced
+    exactly and rounded to FP24, then added to the accumulator in ascending K
+    order and rounded again. float64 holds each block exactly, and has enough
+    precision that rounding a sum of two FP24 values twice changes nothing.
+    """
+    a_blocks = a.view(torch.int8).double().unflatten(-1, (-1, 32))
+    b_blocks = b.view(torch.int8).double().unflatten(-1, (-1, 32))
+    acc = torch.zeros(a.size(0), b.size(0), dtype=torch.float64)
+    for t in range(a_blocks.size(1)):
+        scale_a, scale_b = sa[:, t, None].int(), sb[None, :, t].int()
+        dot = a_blocks[:, t] @ b_blocks[:, t].T
+        block = _round_fp24(torch.ldexp(dot, scale_a + scale_b - 266))
+        is_nan = (scale_a == NAN_SCALE) | (scale_b == NAN_SCALE)
+        acc = _round_fp24(acc + torch.where(is_nan, torch.nan, block))
+    return float_to_fp24(acc.float()) & 0xFFFFFF

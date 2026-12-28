@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from reference import dequantize, float_to_fp24, fp24_to_float, quantize
+from reference import dequantize, float_to_fp24, fp24_to_float, gemm, quantize
 
 
 def test_quantizer_rounding_and_scale_selection():
@@ -85,6 +85,41 @@ def test_fp24_and_dequantize_special_values():
 def test_float_to_fp24_rounding(value, word):
     got = float_to_fp24(torch.tensor([value], dtype=torch.float32))
     assert got.item() & 0xFFFFFF == word
+
+
+@pytest.mark.parametrize(
+    "a, sa, b, sb, word",
+    [
+        # Raw -128 at the largest scale: -8192 * 2^-2 = -2048
+        ([[-128]], [254], [[64]], [10], 0xC50000),
+        # 65537 rounds to 65536 before 1 is added, and that sum ties to even
+        (
+            [[-128] * 4 + [1], [1]],
+            [133] * 2,
+            [[-128] * 4 + [1], [1]],
+            [133] * 2,
+            0x478000,
+        ),
+        # Blocks that overflow in opposite directions make an invalid sum
+        (
+            [[127] * 32, [127] * 32],
+            [254] * 2,
+            [[127] * 32, [-127] * 32],
+            [254] * 2,
+            0x7FC000,
+        ),
+        ([[127] * 32], [254], [[-127] * 32], [254], 0xFF8000),
+        ([[0]], [255], [[0]], [0], 0x7FC000),
+        ([[1]], [0], [[-1]], [0], 0x000000),
+    ],
+)
+def test_gemm_rounds_each_block(a, sa, b, sb, word):
+    def pack(blocks):
+        padded = [block + [0] * (32 - len(block)) for block in blocks]
+        return torch.tensor(padded, dtype=torch.int8).view(torch.uint8).reshape(1, -1)
+
+    scales_a, scales_b = (torch.tensor([s], dtype=torch.uint8) for s in (sa, sb))
+    assert gemm(pack(a), scales_a, pack(b), scales_b).item() == word
 
 
 @pytest.mark.parametrize(
