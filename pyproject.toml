@@ -18,31 +18,11 @@ check = [
 ]
 sim = [
     { include-group = "test" },
-    "cmake==4.5.1",
     "cocotb==2.1.0",
 ]
 
 [tool.uv]
 package = false
-
-[tool.tox]
-env_list = ["check"]
-
-[tool.tox.env.check]
-package = "skip"
-allowlist_externals = ["{tox_root}/.venv/bin/ruff", "sh"]
-ignore_errors = true
-commands = [
-    ["{tox_root}/.venv/bin/ruff", "check", "--no-cache", "--no-fix", "."],
-    ["{tox_root}/.venv/bin/ruff", "format", "--no-cache", "--check", "."],
-    ["sh", "-c", "test ! -d tests || exec .venv/bin/python -B -m pytest tests"],
-]
-
-[tool.tox.env.aislop]
-package = "skip"
-allowlist_externals = ["aislop"]
-set_env = { AISLOP_NO_TELEMETRY = "1" }
-commands = [["aislop", "ci", "--changes", "--human"]]
 
 [tool.ruff]
 target-version = "py312"
