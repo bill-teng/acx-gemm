@@ -640,7 +640,7 @@ fn test_engines_share_a_job() {
         check_shares<u32:1>(u32:3, u32:7, decode, u32:21);
         check_shares<u32:3>(u32:4, u32:5, decode, u32:10);  // By row, two rows at most
         check_shares<u32:4>(u32:3, u32:9, decode, u32:9);  // By column, three at most
-        check_shares<u32:5>(u32:2, u32:2, decode, u32:2);  // More engines than rows
+        check_shares<u32:5>(u32:4, u32:2, decode, u32:2);  // By row, since it has more rows
         check_shares<u32:32>(u32:1, u32:40, decode, u32:2);
     }(())
 }
