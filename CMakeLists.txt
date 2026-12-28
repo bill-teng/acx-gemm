@@ -42,7 +42,8 @@ add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
   TARGET_DEPENDS gemm)
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
   -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
+add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
+  "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
 
 set(LANE_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
 set(VENDOR_LANE "" CACHE FILEPATH "Optional self-contained clocked vendor lane Verilog")
