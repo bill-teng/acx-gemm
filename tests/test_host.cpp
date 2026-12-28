@@ -2,8 +2,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -96,6 +99,33 @@ TEST(Run, DroppingTheLastHandleWaits) {
   });
   { const acx::run run = small_job(device).start(acx::gemm(device)); }
   EXPECT_TRUE(done);
+}
+
+TEST(Device, EnumeratesOnlyTheFpgaOfEachCard) {
+  const std::filesystem::path sysfs = std::filesystem::path(testing::TempDir()) / "acx_pci";
+  std::filesystem::remove_all(sysfs);
+  const auto add = [&](const char* slot, const char* vendor, const char* id) {
+    std::filesystem::create_directories(sysfs / slot);
+    std::ofstream(sysfs / slot / "vendor") << vendor << '\n';
+    std::ofstream(sysfs / slot / "device") << id << '\n';
+  };
+  add("0000:81:00.0", "0x1b59", "0x0012");
+  add("0000:03:00.0", "0x1b59", "0x0012");
+  add("0000:04:00.0", "0x12ba", "0x0079");  // A VP815's management controller
+  add("0000:05:00.0", "0x1b59", "0x0010");  // Another Achronix card
+  EXPECT_EQ(acx::enumerate_devices(sysfs),
+            (std::vector<std::string>{"0000:03:00.0", "0000:81:00.0"}));
+  EXPECT_TRUE(acx::enumerate_devices(sysfs / "missing").empty());
+}
+
+TEST(Device, OpensTheBoardInASlot) {
+  std::string opened;
+  const acx::device device("0000:03:00.0", [&](const std::string& slot) {
+    opened = slot;
+    return acx::software_board();
+  });
+  EXPECT_EQ(opened, "0000:03:00.0");
+  EXPECT_EQ(acx::bo(device, 64, ddr4).size(), 64);
 }
 
 TEST(Device, RunsConcurrentJobsOneAtATime) {

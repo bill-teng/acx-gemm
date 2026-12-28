@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,11 @@ struct region {
   uint64_t offset;
   size_t size;
 };
+
+// Lists the PCIe slots that hold a VP815, such as "0000:03:00.0", in order. It reads Linux
+// sysfs, so the list is empty on other systems.
+std::vector<std::string> enumerate_devices(
+    const std::filesystem::path& sysfs = "/sys/bus/pci/devices");
 
 // How the runtime reaches a card, as three callables. Transfers may overlap execute, but
 // only on buffers that no running job uses.
@@ -74,6 +81,10 @@ class run {
 template <class Board>
 class device {
  public:
+  // Opens the card in a PCIe slot. `connect` takes the slot and returns the card's board.
+  template <class Connect>
+  device(const std::string& slot, Connect connect) : device(connect(slot)) {}
+  // Opens a board that has no slot, such as software_board().
   explicit device(Board board) : state_(std::make_shared<state>(std::move(board))) {}
 
   // For kernels: queues job(board) and keeps `buffers` allocated until it finishes. Jobs
@@ -104,6 +115,9 @@ class device {
   };
   std::shared_ptr<state> state_;
 };
+
+template <class Connect>
+device(const std::string&, Connect) -> device<std::invoke_result_t<Connect, const std::string&>>;
 
 // A buffer in device memory, freed with its last handle.
 template <class Board>

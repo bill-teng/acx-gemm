@@ -1,5 +1,6 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include "acx.hpp"
@@ -27,9 +28,10 @@ NB_MODULE(acx, m) {
 
   nb::class_<acx::run>(m, "run").def("wait", &acx::run::wait, release_gil());
 
-  nb::class_<device>(m, "device").def("__init__", [](device* self) {
-    new (self) device(acx::software_board());
-  });
+  m.def("enumerate_devices", [] { return acx::enumerate_devices(); });
+  nb::class_<board>(m, "board");
+  m.def("software_board", &acx::software_board);
+  nb::class_<device>(m, "device").def(nb::init<board>(), "board"_a);
 
   nb::class_<bo>(m, "bo")
       .def(nb::init<const device&, size_t, acx::memory>(), "device"_a, "size"_a, "memory"_a)

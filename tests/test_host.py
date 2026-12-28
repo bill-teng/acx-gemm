@@ -9,6 +9,10 @@ from reference import gemm, quantize
 DDR4, GDDR6 = acx.memory.ddr4, acx.memory.gddr6
 
 
+def software_device():
+    return acx.device(acx.software_board())
+
+
 def load(device, data, memory):
     buffer = acx.bo(device, data.numel(), memory)
     buffer.write(data)
@@ -59,7 +63,7 @@ def pack(words):
 )
 def test_gemm_matches_reference(engines, m, n, k, scales):
     operands, want = random_operands(m, n, k, scales)
-    device = acx.device()
+    device = software_device()
     c = acx.bo(device, 3 * m * n, DDR4)
     acx.gemm(device, engines)(*load_operands(device, *operands), c, m, n, k).wait()
     assert c.read() == want
@@ -68,7 +72,7 @@ def test_gemm_matches_reference(engines, m, n, k, scales):
 def test_quantized_weights_stay_loaded_between_runs():
     m, n, k = 2, 40, 100
     rng = torch.Generator().manual_seed(815)
-    device = acx.device()
+    device = software_device()
 
     def quantized(rows):
         data, scales = quantize(torch.randn(rows, k, generator=rng))
@@ -88,7 +92,7 @@ def test_quantized_weights_stay_loaded_between_runs():
 
 def test_run_outlives_the_other_handles():
     operands, want = random_operands(1, 512, 640, (120, 134))
-    device = acx.device()
+    device = software_device()
     c = acx.bo(device, len(want), DDR4)
     run = acx.gemm(device)(*load_operands(device, *operands), c, 1, 512, 640)
     del device
@@ -123,7 +127,7 @@ def test_split_uses_every_engine():
 
 
 def test_memory_is_bounded_and_reused():
-    device = acx.device()
+    device = software_device()
     whole = acx.bo(device, 16 * 2**30, DDR4)
     with pytest.raises(RuntimeError, match="out of DDR4"):
         acx.bo(device, 1, DDR4)
@@ -143,7 +147,7 @@ def test_memory_is_bounded_and_reused():
 def test_gemm_rejects_mismatched_buffers():
     m, n, k = 2, 2, 32
     operands, _ = random_operands(m, n, k, (120, 134))
-    device = acx.device()
+    device = software_device()
     multiply = acx.gemm(device)
     a, sa, b, sb = load_operands(device, *operands)
     c = acx.bo(device, 3 * m * n, DDR4)
@@ -153,7 +157,10 @@ def test_gemm_rejects_mismatched_buffers():
         ((a, sa, b, sb, a, m, n, k), "c needs 2 x 6 bytes, has 64"),
         ((b, sa, a, sb, c, m, n, k), "a is in the wrong memory"),
         ((a, sa, a, sb, c, m, n, k), "b is in the wrong memory"),
-        ((a, sa, b, sb, acx.bo(acx.device(), 12, DDR4), m, n, k), "another device"),
+        (
+            (a, sa, b, sb, acx.bo(software_device(), 12, DDR4), m, n, k),
+            "another device",
+        ),
     ]:
         with pytest.raises(ValueError, match=message):
             _ = multiply(*args)
@@ -166,7 +173,7 @@ def test_gemm_rejects_mismatched_buffers():
 
 
 def test_rejects_invalid_arguments():
-    device = acx.device()
+    device = software_device()
     for engines in (0, 33):
         with pytest.raises(ValueError, match="engines"):
             acx.gemm(device, engines)
@@ -185,3 +192,7 @@ def test_rejects_invalid_arguments():
     for dtype in (torch.int8, torch.float32):
         with pytest.raises(TypeError):
             buffer.write(torch.zeros(32, dtype=dtype))
+
+
+def test_enumerate_devices_lists_slots():
+    assert isinstance(acx.enumerate_devices(), list)

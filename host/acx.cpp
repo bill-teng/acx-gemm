@@ -1,6 +1,27 @@
 #include "acx.hpp"
 
+#include <algorithm>
+#include <fstream>
+
 namespace acx {
+
+std::vector<std::string> enumerate_devices(const std::filesystem::path& sysfs) {
+  if (!std::filesystem::exists(sysfs)) return {};
+  std::vector<std::string> slots;
+  for (const auto& function : std::filesystem::directory_iterator(sysfs)) {
+    const auto id = [&](const char* name) {
+      std::string value;
+      std::ifstream(function.path() / name) >> value;
+      return value;
+    };
+    // The FPGA. The card's management controller is a separate function, 12ba:0079.
+    if (id("vendor") == "0x1b59" && id("device") == "0x0012") {
+      slots.push_back(function.path().filename().string());
+    }
+  }
+  std::ranges::sort(slots);
+  return slots;
+}
 
 std::shared_ptr<const region> allocator::allocate(memory where, size_t size) const {
   constexpr uint64_t LINE = 64;  // One DDR4 beat. GEMM needs 32-byte alignment.

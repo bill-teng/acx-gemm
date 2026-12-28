@@ -46,7 +46,7 @@ Use `-e check` or `-e aislop` to run only one. The `aislop` environment needs No
 
 ## Host API
 
-The C++ library in [host](host) follows the native API of [XRT](https://github.com/Xilinx/XRT). A `device` is a card, a `bo` is a buffer in its memory, and a `run` is a started job. Each kernel is a separate class that starts runs. GEMM is the first. The [nanobind](https://github.com/wjakob/nanobind) module `acx` has the same names.
+The C++ library in [host](host) follows the native API of [XRT](https://github.com/Xilinx/XRT). A `device` is a card in a PCIe slot, a `bo` is a buffer in its memory, and a `run` is a started job. Each kernel is a separate class that starts runs. GEMM is the first. The [nanobind](https://github.com/wjakob/nanobind) module `acx` has the same names.
 
 ```cpp
 #include "acx.hpp"
@@ -74,7 +74,7 @@ In Python, `write` takes any contiguous `uint8` buffer, such as a NumPy array or
 ```python
 import acx
 
-device = acx.device()
+device = acx.device(acx.software_board())
 gemm = acx.gemm(device)
 b = acx.bo(device, weights.nbytes, acx.memory.gddr6)
 b.write(weights)
@@ -85,7 +85,14 @@ result = c.read()
 
 Buffers hold the raw bytes described in [Command and memory layout](#command-and-memory-layout). The device allocates addresses. The GEMM kernel checks each buffer's size and memory and splits the job across engines. It selects decode for a single row and prefill otherwise. `wait` throws if the job fails.
 
-`acx::software_board()` is a bit-exact software model of the card. Python always uses it, because this project has no board driver. To run on a card from C++, pass the `device` constructor an `acx::board` with three callables: `write`, `read` and `execute`. The board is a template parameter, so these calls are static.
+These examples use `acx::software_board()`, a bit-exact software model of the card. To use a real card, list the PCIe slots that hold one and open a slot:
+
+```cpp
+std::vector<std::string> slots = acx::enumerate_devices();  // {"0000:03:00.0", ...}
+acx::device device(slots.at(0), connect);
+```
+
+This project has no board driver, so you supply `connect`. It takes the slot and returns an `acx::board` with three callables: `write`, `read` and `execute`. The board is a template parameter, so these calls are static. Enumeration reads Linux sysfs and is empty on other systems. Python can list slots but only opens the software model.
 
 To add a kernel, use [gemm.hpp](host/gemm.hpp) and [gemm.cpp](host/gemm.cpp) as the model:
 
