@@ -1,0 +1,21 @@
+[project]
+name = "acx-gemm"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+lint = ["ruff==0.17.8"]
+test = [
+    "numpy==2.5.5",
+    "pytest==9.2.0",
+    "torch==2.15.0",
+]
+sim = [
+    { include-group = "test" },
+    "cmake==4.5.1",
+    "cocotb==2.1.0",
+]
+
+[tool.uv]
+package = false
