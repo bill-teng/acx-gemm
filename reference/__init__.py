@@ -55,12 +55,11 @@ def float_to_fp24(values: torch.Tensor) -> torch.Tensor:
     """Round CPU float32 values to raw FP24 words (int32, RNE, FTZ subnormals)."""
     x = values.to(dtype=torch.float32).contiguous()
     bits = x.view(torch.int32)
-    exp = (bits >> 23) & 0xFF
     sign = (bits >> 8) & 0x800000
     # Round-to-nearest-even from 23-bit mantissa to 15-bit mantissa.
     rounded = ((bits & 0x7FFFFFFF) + 0x7F + ((bits >> 8) & 1)) >> 8
     out = sign | (rounded & 0x7FFFFF)
-    out = torch.where(exp == 0, 0, out)
+    out = torch.where((out & 0x7F8000) == 0, 0, out)
     out = torch.where(torch.isinf(x), sign | INF, out)
     out = torch.where(torch.isnan(x), NAN, out)
     return out

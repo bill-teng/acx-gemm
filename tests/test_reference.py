@@ -63,6 +63,31 @@ def test_fp24_and_dequantize_special_values():
 
 
 @pytest.mark.parametrize(
+    "value, word",
+    [
+        # Ties to even, and values just above and below a tie
+        (1 + 2.0**-16, 0x3F8000),
+        (1 + 3 * 2.0**-16, 0x3F8002),
+        (1 + 2.0**-16 + 2.0**-23, 0x3F8001),
+        (1 + 2.0**-16 - 2.0**-23, 0x3F8000),
+        # Sign, and a carry into the exponent
+        (-(1 + 3 * 2.0**-16), 0xBF8002),
+        (2 - 2.0**-23, 0x400000),
+        # Overflow boundary
+        ((2 - 2.0**-15) * 2.0**127, 0x7F7FFF),
+        ((2 - 2.0**-16) * 2.0**127, 0x7F8000),
+        # Flush only results that are still subnormal after rounding
+        (2.0**-126, 0x008000),
+        (2.0**-126 * (1 - 2.0**-17), 0x008000),
+        (-(2.0**-127), 0x000000),
+    ],
+)
+def test_float_to_fp24_rounding(value, word):
+    got = float_to_fp24(torch.tensor([value], dtype=torch.float32))
+    assert got.item() & 0xFFFFFF == word
+
+
+@pytest.mark.parametrize(
     "m, n, k",
     [
         # Block boundaries and tails
