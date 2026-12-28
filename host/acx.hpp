@@ -37,17 +37,6 @@ struct region {
 std::vector<std::string> enumerate_devices(
     const std::filesystem::path& sysfs = "/sys/bus/pci/devices");
 
-// How the runtime reaches a card, as three callables. Transfers may overlap execute, but
-// only on buffers that no running job uses.
-template <class Write, class Read, class Execute>
-struct board {
-  Write write;  // (memory, uint64_t offset, std::span<const uint8_t>)
-  Read read;    // (memory, uint64_t offset, std::span<uint8_t>)
-  // (std::span<const Command>) for each kernel's command type. Returns when every command
-  // is done and throws if one fails.
-  Execute execute;
-};
-
 class allocator {
  public:
   // The memory is free again when the last copy of the result is gone.
@@ -62,7 +51,7 @@ class allocator {
 };
 
 // device, bo and run are handles. Copies refer to the same object.
-template <class Board>
+template <class Driver>
 class bo;
 
 // A started job. Leave its buffers alone until wait returns. Dropping the last handle
@@ -78,19 +67,24 @@ class run {
   std::shared_future<void> done_;
 };
 
-template <class Board>
+// A card in a PCIe slot. Driver is any type with these members:
+//   write(memory, uint64_t offset, std::span<const uint8_t>)
+//   read(memory, uint64_t offset, std::span<uint8_t>)
+//   execute(std::span<const Command>) for each kernel's command type. It returns when every
+//   command is done and throws if one fails.
+// Transfers may overlap execute, but only on buffers that no running job uses.
+template <class Driver>
 class device {
  public:
-  // Opens the card in a PCIe slot. `connect` takes the slot and returns the card's board.
+  // Opens a slot. `connect` takes the slot and returns its driver.
   template <class Connect>
-  device(const std::string& slot, Connect connect) : device(connect(slot)) {}
-  // Opens a board that has no slot, such as software_board().
-  explicit device(Board board) : state_(std::make_shared<state>(std::move(board))) {}
+  device(const std::string& slot, Connect connect)
+      : state_(std::make_shared<state>(slot, connect)) {}
 
-  // For kernels: queues job(board) and keeps `buffers` allocated until it finishes. Jobs
+  // For kernels: queues job(driver) and keeps `buffers` allocated until it finishes. Jobs
   // on a device run one at a time, in no particular order.
   template <class Job>
-  [[nodiscard]] run start(std::vector<bo<Board>> buffers, Job job) const {
+  [[nodiscard]] run start(std::vector<bo<Driver>> buffers, Job job) const {
     for (const auto& buffer : buffers) {
       if (buffer.state_ != state_) {
         throw std::invalid_argument("a buffer belongs to another device");
@@ -100,16 +94,17 @@ class device {
       // The run handle keeps this closure alive, so free the buffers here instead.
       const auto in_use = std::move(buffers);
       const std::lock_guard lock(state->running);
-      job(state->board);
+      job(state->driver);
     };
     return run(std::async(std::launch::async, std::move(work)).share());
   }
 
  private:
-  friend class bo<Board>;
+  friend class bo<Driver>;
   struct state {
-    explicit state(Board b) : board(std::move(b)) {}
-    Board board;
+    template <class Connect>
+    state(const std::string& slot, Connect& connect) : driver(connect(slot)) {}
+    Driver driver;
     acx::allocator allocator;
     std::mutex running;  // Held while a job runs.
   };
@@ -120,10 +115,10 @@ template <class Connect>
 device(const std::string&, Connect) -> device<std::invoke_result_t<Connect, const std::string&>>;
 
 // A buffer in device memory, freed with its last handle.
-template <class Board>
+template <class Driver>
 class bo {
  public:
-  bo(const device<Board>& owner, size_t size, memory where)
+  bo(const device<Driver>& owner, size_t size, memory where)
       : state_(owner.state_), region_(state_->allocator.allocate(where, size)) {}
   bool operator==(const bo&) const = default;  // Same buffer, not same contents
 
@@ -133,15 +128,15 @@ class bo {
   // Both transfer the whole buffer.
   void write(std::span<const uint8_t> data) {
     check(data.size());
-    state_->board.write(region_->where, region_->offset, data);
+    state_->driver.write(region_->where, region_->offset, data);
   }
   void read(std::span<uint8_t> data) const {
     check(data.size());
-    state_->board.read(region_->where, region_->offset, data);
+    state_->driver.read(region_->where, region_->offset, data);
   }
 
  private:
-  friend class device<Board>;
+  friend class device<Driver>;
   void check(size_t bytes) const {
     if (bytes != size()) {
       throw std::invalid_argument("expected " + std::to_string(size()) + " bytes, got " +
@@ -149,7 +144,7 @@ class bo {
     }
   }
 
-  std::shared_ptr<typename device<Board>::state> state_;
+  std::shared_ptr<typename device<Driver>::state> state_;
   std::shared_ptr<const acx::region> region_;
 };
 
