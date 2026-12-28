@@ -67,6 +67,8 @@ A descriptor programs a kernel at runtime. The host writes descriptors to a queu
 [Command and memory layout](#command-and-memory-layout) describes the operands. `split` partitions a job into one descriptor per engine.
 
 ```cpp
+#include <span>
+
 #include "gemm.hpp"
 
 const acx::gemm_descriptor job{.decode = 1, .m = 1, .n = 4096, .k = 8192,
@@ -84,7 +86,7 @@ job = acx.gemm_descriptor(1, 4096, 8192, True, a, b, sa, sb, c)
 queue = b"".join(map(bytes, job.split(32)))
 ```
 
-To add a kernel, define its 64-byte descriptor in a new header with an unused `kernel` value, and bind it in [python.cpp](host/python.cpp). To use the headers from another CMake project, add `host` with `add_subdirectory` and link the `acx` target.
+To add a kernel, define its 64-byte descriptor in a new header with an unused `kernel` value, bind it in [python.cpp](host/python.cpp), and make the engine run it. The engine rejects every `kernel` value that it does not know. To use the headers from another CMake project, add `host` with `add_subdirectory` and link the `acx` target.
 
 ## TC32 memory topology
 

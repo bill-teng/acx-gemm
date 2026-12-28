@@ -49,7 +49,9 @@ def run(
         extra_env={
             **target["env"],
             "SIM_TOP": target["top"],
-            "PYTHONPATH": os.pathsep.join([str(ROOT / "sim"), str(ROOT), *sys.path]),
+            "PYTHONPATH": os.pathsep.join(
+                [str(BUILD / "host"), str(ROOT / "sim"), str(ROOT), *sys.path]
+            ),
             "REPORT": str(Path(target["rtl_dir"]) / "performance.json"),
             **extra_env,
         },
