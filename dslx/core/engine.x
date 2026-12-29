@@ -69,12 +69,15 @@ const ERROR = u3:4;
 
 const GEMM = u32:1;
 const DESCRIPTOR_BYTES = u64:64;
+const WORD_BYTES = u64:3;  // Of one value of C
 
 // A row of A or a column of B. Also the distance from one of this engine's vectors to the next.
 struct Vector {
     addr: u64,
     scale_addr: u64,
-    left: u32,  // Vectors from this one to the end, including those of other engines
+    // Vectors from this one to the end. Engines take turns by row, so for rows this includes
+    // those of other engines.
+    left: u32,
 }
 
 struct Axis {
@@ -82,10 +85,21 @@ struct Axis {
     step: Vector,
 }
 
+// The neighbouring vectors that one engine computes.
+struct Share {
+    first: u32,
+    count: u32,
+    least: u32,  // Vectors in the units that every engine has
+    more: u32,  // Engines that have one unit more
+}
+
 struct Job {
     blocks: u32,
     rows: Axis, columns: Axis,
-    c_row_step: u64, c_column_step: u64,
+    // From the Share of the columns. Every engine has a tile left while fewer than `least` of this
+    // engine's columns are done, and after that only the first `more` engines.
+    least: u32, more: u32,
+    c_row_step: u64,
 }
 
 // One segment of a tile's weights, or of one row of activations.
@@ -179,22 +193,39 @@ fn finish_job<TC: bool>(s: State, slot: Slot) -> State {
     }
 }
 
-// Engines take turns by row, or by column if there are too few rows to go around.
+// Engines take turns by row, or split the columns if there are too few rows to go around.
 fn by_rows(m: u32, n: u32, slot: Slot) -> bool { m >= slot.engines || m >= n }
 
-fn axis(base: u64, scale_base: u64, size: u32, blocks: u32, shared: bool, slot: Slot) -> Axis {
-    let slot = if shared { slot } else { Slot { index: u32:0, engines: u32:1 } };
+// Cuts `size` vectors into units of 2^unit_bits, and gives each engine the next run of units. No
+// engine has more units than the one before it, or two more than any other. The last unit may be
+// partial. A unit must divide TILE_COLUMNS, which `next_read` relies on.
+fn split(size: u32, unit_bits: u32, slot: Slot) -> Share {
+    let units = ((size - u32:1) >> unit_bits) + u32:1;
+    let (least, more) = (units / slot.engines, units % slot.engines);
+    let first_unit = slot.index * least + if slot.index < more { slot.index } else { more };
+    let own = least + (slot.index < more) as u32;
+    let first = first_unit << unit_bits;
+    let count = if own == u32:0 {
+        u32:0
+    } else if first_unit + own == units {
+        size - first
+    } else {
+        own << unit_bits
+    };
+    Share { first, count, least: least << unit_bits, more }
+}
+
+// The vectors of one matrix from `first` on, `step` apart.
+fn axis(base: u64, scale_base: u64, blocks: u32, first: u32, step: u32, left: u32) -> Axis {
     let stride = (blocks as u64) << u32:5;
     let scale_stride = ((blocks as u64) + u64:31) & !u64:31;
-    let (index, engines) = (slot.index as u64, slot.engines as u64);
+    let (first, step_vectors) = (first as u64, step as u64);
     Axis {
         first: Vector {
-            addr: base + index * stride,
-            scale_addr: scale_base + index * scale_stride,
-            left: if slot.index < size { size - slot.index } else { u32:0 },
+            addr: base + first * stride, scale_addr: scale_base + first * scale_stride, left
         },
         step: Vector {
-            addr: engines * stride, scale_addr: engines * scale_stride, left: slot.engines
+            addr: step_vectors * stride, scale_addr: step_vectors * scale_stride, left: step
         },
     }
 }
@@ -237,11 +268,14 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
 
     let blocks = ((k - u32:1) >> u32:5) + u32:1;
     let shares_rows = by_rows(m, n, slot);
-    let rows = axis(a_base, sa_base, m, blocks, shares_rows, slot);
-    let columns = axis(b_base, sb_base, n, blocks, !shares_rows, slot);
-    let row_bytes = (n as u64) * u64:3;
-    let c_first = c_base + ((m - rows.first.left) as u64) * row_bytes +
-                  ((n - columns.first.left) as u64) * u64:3;
+    let alone = Slot { index: u32:0, engines: u32:1 };
+    let row_slot = if shares_rows { slot } else { alone };
+    let rows_left = if row_slot.index < m { m - row_slot.index } else { u32:0 };
+    let rows = axis(a_base, sa_base, blocks, row_slot.index, row_slot.engines, rows_left);
+    let share = split(n, u32:0, if shares_rows { alone } else { slot });
+    let columns = axis(b_base, sb_base, blocks, share.first, u32:1, share.count);
+    let row_bytes = (n as u64) * WORD_BYTES;
+    let c_first = c_base + (row_slot.index as u64) * row_bytes + (share.first as u64) * WORD_BYTES;
     if !valid {
         State { phase: ERROR, ..zero!<State>() }
     } else if rows.first.left == u32:0 || columns.first.left == u32:0 {
@@ -250,9 +284,8 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
         State {
             phase: RUN, queue_base: s.queue_base, count: s.count,
             job: Job {
-                blocks, rows, columns,
+                blocks, rows, columns, least: share.least, more: share.more,
                 c_row_step: (rows.step.left as u64) * row_bytes,
-                c_column_step: (columns.step.left as u64) * u64:3,
             },
             weights: begin_stream(columns, rows), acts: begin_stream(rows, columns),
             c_tile: c_first, c_row: c_first, c_word: c_first,
@@ -297,8 +330,9 @@ fn next_read<WEIGHTS: bool>(
     let ends_bank = ends_vector && (last_vector || !WEIGHTS);
     // Engines that split the columns all read the same rows, as long as they have a tile left.
     let shared = !WEIGHTS && axis.step.left == u32:1;
-    let engines_left = s.others_left + slot.index;
-    let sharers = if engines_left < slot.engines { engines_left } else { slot.engines };
+    // Of this engine's columns, those in earlier tiles. With `more` 0, `least` may have wrapped to 0.
+    let done = job.columns.first.left - s.others_left;
+    let sharers = if done < job.least || job.more == u32:0 { slot.engines } else { job.more };
 
     let read = Read {
         valid: true,
@@ -458,11 +492,12 @@ fn write_beat(offset: u64, split: bool, value: u24) -> (u64, Beat, u32, bool) {
 fn next_word(s: State, settings: Settings) -> State {
     let sums = s.sums[s.word.bank];
     let next_row = s.c_row + s.job.c_row_step;
-    let next_tile = if sums.last_tile { s.c_tile + (s.job.c_column_step << u32:4) } else { s.c_tile };
+    let tile_bytes = WORD_BYTES * TILE_COLUMNS as u64;
+    let next_tile = if sums.last_tile { s.c_tile + tile_bytes } else { s.c_tile };
     if s.word.column != sums.last_column {
         State {
             word: Place { column: s.word.column + u4:1, ..s.word },
-            c_word: s.c_word + s.job.c_column_step, ..s
+            c_word: s.c_word + WORD_BYTES, ..s
         }
     } else if s.word.row != sums.last_row {
         State {
@@ -652,7 +687,7 @@ fn test_fetches_descriptor_from_ddr() {
             first: Vector { addr: u64:0xc0, scale_addr: u64:0x80, left: u32:11 },
             step: Vector { addr: u64:128, scale_addr: u64:32, left: u32:1 },
         },
-        c_row_step: u64:33, c_column_step: u64:3,
+        least: u32:11, more: u32:0, c_row_step: u64:33,
     });
     assert_eq(s.c_word, u64:0x60);
 }
@@ -755,8 +790,75 @@ fn share(m: u32, n: u32, slot: Slot) -> (u32, u64) {
         let (rows, columns) = (count(s.job.rows), count(s.job.columns));
         (rows * columns, (rows * columns) as u64 * s.c_word +
          columns as u64 * sum_below(rows) * s.job.c_row_step +
-         rows as u64 * sum_below(columns) * s.job.c_column_step)
+         rows as u64 * sum_below(columns) * WORD_BYTES)
     }
+}
+
+fn check_split<ENGINES: u32>(size: u32, unit_bits: u32) {
+    let unit = u64:1 << unit_bits;
+    let units = ((size as u64 + unit - u64:1) >> unit_bits) as u32;
+    let (end, _) = for (index, (end, previous)) in u32:0..ENGINES {
+        let share = split(size, unit_bits, Slot { index, engines: ENGINES });
+        let own = ((share.count as u64 + unit - u64:1) >> unit_bits) as u32;
+        assert_eq(own == units / ENGINES || own == units / ENGINES + u32:1, true);
+        assert_eq(own <= previous, true);
+        if share.count != u32:0 {
+            assert_eq((share.first, share.first as u64 & (unit - u64:1)), (end, u64:0));
+        } else {};
+        (end + share.count, own)
+    }((u32:0, units));
+    assert_eq(end, size);
+}
+
+#[test]
+fn test_splits_into_neighbouring_units() {
+    for (size, ()) in u32[8]:[1, 31, 32, 33, 129, 1024, 1056, 0xffffffff] {
+        for (unit_bits, ()) in u32[2]:[0, 5] {
+            check_split<u32:1>(size, unit_bits);
+            check_split<u32:5>(size, unit_bits);
+            check_split<u32:32>(size, unit_bits);
+        }(())
+    }(())
+}
+
+// Compares `sharers` with a count of the engines that have a column left, for every pass of
+// every engine.
+fn check_sharers<ENGINES: u32>(n: u32, unit_bits: u32) {
+    for (index, ()) in u32:0..ENGINES {
+        let slot = Slot { index, engines: ENGINES };
+        let share = split(n, unit_bits, slot);
+        let rows = axis(u64:0, u64:0, u32:1, u32:0, u32:1, u32:1);
+        let columns = axis(u64:0, u64:0, u32:1, share.first, u32:1, share.count);
+        let job = Job {
+            blocks: u32:1, rows, columns, least: share.least, more: share.more, ..zero!<Job>()
+        };
+        let acts = begin_stream(rows, columns);
+        for (pass, ()) in u32:0..u32:66 {
+            let done = pass * TILE_COLUMNS;
+            if done < share.count {
+                let taking = for (other, taking) in u32:0..ENGINES {
+                    let theirs = split(n, unit_bits, Slot { index: other, engines: ENGINES });
+                    taking + (theirs.count > done) as u32
+                }(u32:0);
+                let stream = Stream { others_left: share.count - done, ..acts };
+                let (_, read) = next_read<false>(stream, job, slot, SETTINGS);
+                assert_eq(read.sharers as u32, taking);
+            } else {};
+        }(())
+    }(())
+}
+
+#[test]
+fn test_sharers_are_the_engines_with_a_tile_left() {
+    for (n, ()) in u32[8]:[1, 31, 32, 33, 129, 515, 1024, 1056] {
+        for (unit_bits, ()) in u32[2]:[0, 4] {
+            check_sharers<u32:1>(n, unit_bits);
+            check_sharers<u32:5>(n, unit_bits);
+            check_sharers<u32:32>(n, unit_bits);
+        }(())
+    }(());
+    // `least` wraps to 0.
+    check_sharers<u32:1>(u32:0xffffffff, u32:5);
 }
 
 #[test]
@@ -769,7 +871,7 @@ fn test_engines_that_split_the_columns_share_the_rows() {
     let (_, read) = next_read<true>(s.weights, s.job, slot, SETTINGS);
     assert_eq(read.sharers, u6:0);
     let sharers = for (i, sharers) in u32:0..u32:3 {
-        let acts = Stream { others_left: s.acts.others_left - i * u32:64, ..s.acts };
+        let acts = Stream { others_left: s.acts.others_left - i * TILE_COLUMNS, ..s.acts };
         let (_, read) = next_read<false>(acts, s.job, slot, SETTINGS);
         update(sharers, i, read.sharers)
     }(u6[3]:[0, ...]);
