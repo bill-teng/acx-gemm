@@ -8,8 +8,9 @@ from pathlib import Path
 import acx
 import cocotb
 import torch
-from check_gemm import assert_fp24_equal, expected, inputs, tick
+from check_gemm import assert_fp24_equal, expected, inputs
 from cocotb.triggers import Timer
+from memory import tick
 
 CORES = int(os.environ["NUM_TC"])
 NAPS = 2 * CORES
@@ -165,7 +166,7 @@ async def run(d, decode, k, seed):
         int.from_bytes(bytes(memory[addr_c + 3 * j + h] for h in range(3)), "little")
         for j in range(m * n)
     ]
-    assert_fp24_equal(got_words, expected(a, b, sa, sb, m, n, k))
+    assert_fp24_equal(got_words, expected((a, sa), (b, sb), k))
     return {
         "decode": decode,
         "seed": seed,
