@@ -5,9 +5,7 @@
     parameter [31:0] BANKS = @BUFFER_BANKS@
 )(
     input wire clk,
-`ifdef GEMM_CLOCKED
     input wire mlp_clk,
-`endif
     input wire rst,
     input wire start,
     input wire [63:0] queue_base,
@@ -76,8 +74,6 @@
   wire [4095:0] next_state;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
 
-  // Weights, activations and partial sums each have one or two banks. With two, the engine fills
-  // one while the MAC uses the other. Each reader of B fills its own half of the weights.
 `ifndef GEMM_TC
   wire [1:0] b_arready = 2'b0, b_rvalid = 2'b0, b_rlast = 2'b0;
   wire [3:0] b_rresp = 4'b0;
@@ -86,119 +82,201 @@
   wire [127:0] b_araddr;
   wire [15:0] b_arlen;
 `endif
+  // The engine works on clk. In every cycle it can start one step, which multiplies a block of one
+  // row of A with 16 columns of B. The 8 lanes do that in two mlp_clk cycles. Lane i holds columns
+  // i, i + 8, i + 16 and i + 24 of a tile. All lanes use the same addresses.
+  localparam integer LANES = 8;
   wire [1:0] fill_weights, fill_weight_scales;
-  wire [8:0] fill_place0, fill_place1, weight_place;
-  wire fill_acts, fill_act_scales, fill_bank;
-  wire [4:0] fill_block;
-  wire issue, from_zero, weight_half, act_bank;
-  wire [4:0] block;
-  wire [10:0] place, result_place, word_place;
-  wire result_valid;
-  wire [23:0] result;
-  reg [255:0] weights0 [0:BANKS*256-1];
-  reg [255:0] weights1 [0:BANKS*256-1];
-  reg [255:0] weight_scales0 [0:BANKS*8-1];
-  reg [255:0] weight_scales1 [0:BANKS*8-1];
-  reg [255:0] acts [0:BANKS*32-1];
-  reg [255:0] act_scales [0:BANKS-1];
-  reg [23:0] sums0 [0:TILE_ROWS*16-1];
-  reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*16 : 1)-1];
-  reg [255:0] a, b0, b1, a_scales, b_scales;
-  reg [23:0] sum0, sum1;
+  wire [10:0] fill_place0, fill_place1;
+  wire fill_acts, fill_act_scales;
+  wire [8:0] fill_place;
+  wire step_valid, from_zero, weight_bank, sum_bank, half;
+  wire [8:0] act_place;
+  wire [5:0] row;
+  wire [4:0] last_column;
+  /* verilator lint_off UNOPTFLAT */
+  wire [11:0] word_place;  // Depends only on state, like done
+  /* verilator lint_on UNOPTFLAT */
+
+  // `second` tells the two mlp_clk cycles of a clk cycle apart.
+  reg toggle, toggle_mlp;
+  always @(posedge clk) toggle <= !rst && !toggle;
+  always @(posedge mlp_clk) toggle_mlp <= !rst && toggle;
+  wire second = toggle == toggle_mlp;
+
+  // Each reader of B can deliver a beat per clk cycle. The lanes store them one after the other.
+  reg [1:0] store_weights, store_scales;
+  reg [10:0] store_place0, store_place1;
+  reg [511:0] store_data;
+  always @(posedge clk) begin
+    store_weights <= fill_weights;
+    store_scales <= fill_weight_scales;
+    store_place0 <= fill_place0;
+    store_place1 <= fill_place1;
+    store_data <= b_rdata;
+  end
+  wire [10:0] store_place = second ? store_place1 : store_place0;
+  wire [255:0] store_beat = second ? store_data[511:256] : store_data[255:0];
+
+  // The step of this clk cycle, and what is left of it one mlp_clk cycle later
+  reg start_valid, start_from_zero, start_weight_bank, start_sum_bank, start_half;
+  reg [8:0] start_act_place;
+  reg [5:0] start_row;
+  reg mac_valid, mac_from_zero, mac_bank;
   reg [4:0] mac_block;
-  reg mac_half, mac_bank, mac_from_zero, word_bank;
-  // The top bits of an address are always zero if its buffer is smaller.
+  reg [7:0] mac_sums;
+  always @(posedge clk) begin
+    start_valid <= step_valid && !rst;
+    start_from_zero <= from_zero;
+    start_weight_bank <= weight_bank;
+    start_act_place <= act_place;
+    start_sum_bank <= sum_bank;
+    start_row <= row;
+    start_half <= half;
+  end
+  always @(posedge mlp_clk) begin
+    mac_valid <= start_valid && !rst;
+    mac_from_zero <= start_from_zero;
+    mac_bank <= start_sum_bank;
+    mac_block <= start_act_place[4:0];
+    mac_sums <= {start_row, start_half, second};
+  end
+
+  // Weights, activations and partial sums each have one or two banks. With two, the engine fills
+  // one while the MACs use the other. The top bits of an address are always zero if its buffer is
+  // smaller.
   /* verilator lint_off WIDTHTRUNC */
+  reg [255:0] acts [0:BANKS*256-1];
+  reg [255:0] act_scales [0:BANKS*8-1];
+  reg [255:0] act_read, act_scales_read, a;
+  reg [7:0] sa;
   always @(posedge clk) begin
-    if (fill_weights[0]) weights0[fill_place0] <= b_rdata[0 +: 256];
-    if (fill_weights[1]) weights1[fill_place1] <= b_rdata[256 +: 256];
-    if (fill_weight_scales[0]) weight_scales0[fill_place0[8:5]] <= b_rdata[0 +: 256];
-    if (fill_weight_scales[1]) weight_scales1[fill_place1[8:5]] <= b_rdata[256 +: 256];
-    if (fill_acts) acts[{fill_bank, fill_block}] <= rdata;
-    if (fill_act_scales) act_scales[fill_bank] <= rdata;
-    if (result_valid && !result_place[10]) sums0[result_place[9:0]] <= result;
-    if (result_valid && result_place[10]) sums1[result_place[9:0]] <= result;
-    b0 <= weights0[weight_place];
-    b1 <= weights1[weight_place];
-    b_scales <= weight_place[4] ? weight_scales1[weight_place[8:5]] : weight_scales0[weight_place[8:5]];
-    a <= acts[{act_bank, block}];
-    a_scales <= act_scales[act_bank];
-    sum0 <= sums0[issue && !place[10] ? place[9:0] : word_place[9:0]];
-    sum1 <= sums1[issue && place[10] ? place[9:0] : word_place[9:0]];
-    mac_block <= block;
-    mac_half <= weight_half;
-    mac_bank <= place[10];
-    mac_from_zero <= from_zero;
-    word_bank <= word_place[10];
+    if (fill_acts) acts[fill_place] <= rdata;
+    if (fill_act_scales) act_scales[fill_place[8:5]] <= rdata;
   end
+  always @(posedge mlp_clk) begin
+    act_read <= acts[start_act_place];
+    act_scales_read <= act_scales[start_act_place[8:5]];
+    a <= act_read;
+    sa <= act_scales_read[8*mac_block +: 8];
+  end
+
+  // The buffer of sums is as wide as the 8 lanes. The MACs never use the bank that C is read from.
+  reg [191:0] sums0 [0:TILE_ROWS*4-1];
+  reg [191:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*4 : 1)-1];
+  reg [191:0] sum0, sum1, words;
+  reg sum_from_zero, sum_from_bank, sum_valid;
+  wire [191:0] accs = sum_from_zero ? 192'b0 : sum_from_bank ? sum1 : sum0;
+  wire [191:0] results;
+  wire [LANES-1:0] results_valid;
+  // Which sums the results are. The lanes run in step, so one of them speaks for all. The engine
+  // has at most 16 steps in flight, so the queue never overflows.
+  reg [12:0] places [0:15];
+  reg [3:0] placed;
+  reg [5:0] written;  // Results of one lane
+  wire result_bank, result_half;
+  wire [5:0] result_row;
+  wire [4:0] result_last_column;
+  assign {result_bank, result_row, result_half, result_last_column} = places[written[4:1]];
+  wire result_valid = results_valid[0];
+  wire [7:0] result_sums = {result_row, result_half, written[0]};
+  always @(posedge clk) begin
+    if (rst) placed <= 4'd0;
+    else if (step_valid) placed <= placed + 4'd1;
+    if (step_valid) places[placed] <= {sum_bank, row, half, last_column};
+  end
+  always @(posedge mlp_clk) begin
+    if (rst) written <= 6'd0;
+    else if (result_valid) written <= written + 6'd1;
+    if (result_valid && !result_bank) sums0[result_sums] <= results;
+    if (result_valid && result_bank) sums1[result_sums] <= results;
+    sum0 <= sums0[mac_valid && !mac_bank ? mac_sums : {word_place[10:5], word_place[4:3]}];
+    sum1 <= sums1[mac_valid && mac_bank ? mac_sums : {word_place[10:5], word_place[4:3]}];
+    sum_valid <= mac_valid && !rst;
+    sum_from_zero <= mac_from_zero;
+    sum_from_bank <= mac_bank;
+  end
+
+  // A step is done when its first 8 results are there, because the others follow at once. The
+  // next step on the same sums reads them later than that.
+  wire [5:0] steps_done = (written + {5'd0, result_valid} + 6'd1) >> 1;
+  reg [4:0] finished, taken;
+  wire step_done = finished != taken;
+  always @(posedge clk) begin
+    finished <= rst ? 5'd0 : steps_done[4:0];
+    taken <= rst ? 5'd0 : taken + {4'd0, step_done};
+  end
+
+  // The largest exponent field in each row of a tile, which is the scale of its MXINT8 block. The
+  // MACs finish the columns of a row in order, so each block of K overwrites the one before.
+  function automatic [7:0] larger(input [7:0] x, input [7:0] y);
+    larger = x > y ? x : y;
+  endfunction
+  wire [63:0] exponents;
+  reg [31:0] pairs;
+  reg [7:0] group_max, row_max, word_scale;
+  reg [6:0] pairs_row, group_row;
+  reg pairs_valid, pairs_first, group_valid, group_first;
+  wire [7:0] next_max = group_first ? group_max : larger(group_max, row_max);
+  reg [7:0] row_scales [0:BANKS*64-1];
+  always @(posedge mlp_clk) begin
+    pairs <= {larger(exponents[63:56], exponents[55:48]), larger(exponents[47:40], exponents[39:32]),
+      larger(exponents[31:24], exponents[23:16]), larger(exponents[15:8], exponents[7:0])};
+    pairs_valid <= result_valid && !rst;
+    pairs_first <= result_sums[1:0] == 2'd0;
+    pairs_row <= {result_bank, result_row};
+    group_max <= larger(larger(pairs[31:24], pairs[23:16]), larger(pairs[15:8], pairs[7:0]));
+    group_valid <= pairs_valid && !rst;
+    group_first <= pairs_first;
+    group_row <= pairs_row;
+    if (group_valid) row_max <= next_max;
+    if (group_valid) row_scales[group_row] <= next_max;
+  end
+
+  // The 8 sums around the engine's word, and the scale of its row
+  always @(posedge clk) begin
+    words <= word_place[11] ? sum1 : sum0;
+    word_scale <= row_scales[word_place[11:5]];
+  end
+  wire [23:0] word = words[24*word_place[2:0] +: 24];
+
+  genvar i;
+  generate
+    for (i = 0; i < LANES; i = i + 1) begin : lane
+      localparam [2:0] LANE = i;
+      reg [255:0] weights [0:BANKS*128-1];
+      reg [255:0] scales [0:BANKS*4-1];
+      reg [255:0] weights_read, scales_read, b;
+      reg [7:0] sb;
+      wire stores = store_place[7:5] == LANE;
+      always @(posedge mlp_clk) begin
+        if (stores && store_weights[second]) weights[{store_place[10:8], store_place[4:0]}] <= store_beat;
+        if (stores && store_scales[second]) scales[store_place[10:8]] <= store_beat;
+        weights_read <= weights[{start_weight_bank, start_half, second, start_act_place[4:0]}];
+        scales_read <= scales[{start_weight_bank, start_half, second}];
+        b <= weights_read;
+        sb <= scales_read[8*mac_block +: 8];
+      end
+      mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(sum_valid), .out_valid(results_valid[i]),
+        .a(a), .b(b), .sa(sa), .sb(sb), .acc(accs[24*i +: 24]), .out(results[24*i +: 24]));
+      // A tile can have fewer columns than lanes.
+      assign exponents[8*i +: 8] =
+        {result_sums[1:0], LANE} <= result_last_column ? results[24*i+15 +: 8] : 8'd0;
+    end
+  endgenerate
   /* verilator lint_on WIDTHTRUNC */
-  wire [255:0] b = mac_half ? b1 : b0;
-  wire [7:0] sa = a_scales[8*mac_block +: 8];
-  wire [7:0] sb = b_scales[8*mac_block +: 8];
-  wire [23:0] acc = mac_from_zero ? 24'b0 : mac_bank ? sum1 : sum0;
-  wire [23:0] word = word_bank ? sum1 : sum0;
-`ifdef GEMM_CLOCKED
-  // The operands change on the same edge as req_toggle, at most once per clk.
-  reg req_toggle;
-  always @(posedge clk) begin
-    if (rst) req_toggle <= 1'b0;
-    else if (issue) req_toggle <= ~req_toggle;
-  end
-  reg req_mlp_d1, req_mlp_d2;
-  always @(posedge mlp_clk) begin
-    if (rst) begin
-      req_mlp_d1 <= 1'b0;
-      req_mlp_d2 <= 1'b0;
-    end else begin
-      req_mlp_d1 <= req_toggle;
-      req_mlp_d2 <= req_mlp_d1;
-    end
-  end
-  wire mac_in_valid = req_mlp_d1 ^ req_mlp_d2;
-  wire mac_out_valid;
-  wire [23:0] mac_out;
-  mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
-    .a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(mac_out));
-  // Results can come on consecutive mlp_clk cycles, faster than clk takes them, so they queue. The
-  // engine has at most 16 MACs in flight, so the queue never overflows.
-  reg [23:0] results [0:15];
-  reg [4:0] written, written_clk, taken;
-  always @(posedge mlp_clk) begin
-    if (rst) written <= 5'b0;
-    else if (mac_out_valid) begin
-      results[written[3:0]] <= mac_out;
-      written <= written + 5'd1;
-    end
-  end
-  always @(posedge clk) begin
-    if (rst) begin
-      written_clk <= 5'b0;
-      taken <= 5'b0;
-    end else begin
-      written_clk <= written;
-      if (result_valid) taken <= taken + 5'd1;
-    end
-  end
-  assign result_valid = written_clk != taken;
-  assign result = results[taken[3:0]];
-`else
-  reg issued;
-  always @(posedge clk) issued <= issue && !rst;
-  assign result_valid = issued;
-  mac arithmetic(.a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(result));
-`endif
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}),
     .settings({TILE_ROWS, BANKS}), .all_done(all_done),
     .bus({arready, rvalid, rdata, rresp, rlast, rid, awready, wready, bvalid, bresp}),
     .ports({b_arready[1], b_rvalid[1], b_rresp[3:2], b_rlast[1],
       b_arready[0], b_rvalid[0], b_rresp[1:0], b_rlast[0]}),
-    .result_valid(result_valid), .word(word),
+    .step_done(step_done), .word(word), .scale(word_scale),
     .out({next_state, {ready, done, error, sharers, absent},
       {arvalid, araddr, arlen, arid, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready},
       {b_arvalid[1], b_araddr[127:64], b_arlen[15:8], b_arvalid[0], b_araddr[63:0], b_arlen[7:0]},
       {fill_weights, fill_weight_scales, fill_place1, fill_place0, fill_acts, fill_act_scales,
-       fill_bank, fill_block, issue, from_zero, weight_half, weight_place, act_bank, block, place,
-       result_place, word_place}}));
+       fill_place, step_valid, from_zero, weight_bank, act_place, sum_bank, row, half, last_column,
+       word_place}}));
   assign arsize = 3'd5;
   assign awsize = 3'd5;
   assign arburst = 2'd1;

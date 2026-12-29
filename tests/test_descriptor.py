@@ -13,3 +13,12 @@ def test_descriptor_bytes():
     )
     scales = acx.gemm_descriptor(1, 1, 1, False, sa_base=64, sb_base=96)
     assert struct.unpack("<6I5Q", bytes(scales)) == (1, 0, 1, 1, 1, 0, 0, 0, 64, 96, 0)
+    assert (descriptor.output, scales.output) == (0, 0)
+
+
+def test_descriptor_output():
+    for output in (1, 2):
+        # The engine rejects 2, so tests must be able to send it.
+        descriptor = acx.gemm_descriptor(1, 1, 1, False, output=output)
+        assert descriptor.output == output
+        assert struct.unpack_from("<6I", bytes(descriptor))[5] == output

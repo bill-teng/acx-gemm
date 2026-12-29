@@ -100,12 +100,12 @@ def test_mac(build):
     run(build, "mac", test_filter=r"\.compare$")
 
 
+def test_mxint8(build):
+    run(build, "mxint8")
+
+
 def test_mac_clocked(build):
     run(build, "mac_clocked", test_filter=r"\.compare_clocked$")
-
-
-def test_gemm(build, operator):
-    run(build, "gemm", plusargs=operator)
 
 
 def test_gemm_array(build):
@@ -116,8 +116,8 @@ def test_clocked(build, operator):
     run(build, "clocked", plusargs=[*operator, *cycle_limits(build)])
 
 
-def test_uneven_mac(build):
-    run(build, "uneven_mac", test_filter="full_matrix/case=(tail|state_read_prefill)/")
+def test_late_mac(build):
+    run(build, "late_mac", test_filter="full_matrix/case=(tail|state_read_prefill)/")
 
 
 def test_tc(build):

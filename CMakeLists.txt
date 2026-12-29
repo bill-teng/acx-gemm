@@ -67,20 +67,20 @@ endfunction()
 compile_mac("${rtl}" mac)
 add_custom_target(mac ALL DEPENDS "${rtl}/mac.sv")
 add_test(NAME arithmetic COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mac.x")
+xls_compile(SOURCE dslx/math/mxint8.x OUTPUT "${rtl}/mxint8.sv" TOP convert)
+add_custom_target(mxint8 ALL DEPENDS "${rtl}/mxint8.sv")
+add_test(NAME conversion COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mxint8.x")
 add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
   SOURCES "${rtl}/smoke.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS smoke)
 add_sim(NAME mac TOP mac MODULE check_mac RTL_DIR "${rtl}"
   SOURCES "${rtl}/mac.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS mac)
-dslx(dslx/core/engine.x)
-configure_gemm("${rtl}/gemm.sv")
-add_custom_target(gemm ALL DEPENDS "${rtl}/gemm.sv" mac engine)
-add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
-  SOURCES "${rtl}/gemm.sv" "${rtl}/engine.sv" "${rtl}/mac.sv" VERILATOR_ARGS -Wno-fatal
-  TARGET_DEPENDS gemm)
+add_sim(NAME mxint8 TOP mxint8 MODULE check_mxint8 RTL_DIR "${rtl}"
+  SOURCES "${rtl}/mxint8.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS mxint8)
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
   -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 foreach(module engine fabric ddr4_arbiter)
-  add_test(NAME ${module} COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
+  add_test(NAME ${module} COMMAND "${XLS_BIN}/dslx_interpreter_main"
+    "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core:${CMAKE_SOURCE_DIR}/dslx/math"
     "${CMAKE_SOURCE_DIR}/dslx/core/${module}.x")
 endforeach()
 
@@ -114,7 +114,7 @@ add_custom_target(handoff ALL DEPENDS "${export_stamp}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv")
 # The macros register both ends of this logic.
 compile_mac("${clocked}" mac PIPELINE_STAGES ${MAC_STAGES} NO_END_REGISTERS)
-configure_gemm("${clocked}/gemm.sv" CLOCKED)
+configure_gemm("${clocked}/gemm.sv")
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
 add_dependencies(handoff pipeline)
 add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
@@ -139,11 +139,11 @@ if(VERILATOR)
   add_test(NAME primitives COMMAND "${Python3_EXECUTABLE}" -m pytest -q sim/test_sim.py::test_primitives
     --build-dir "${CMAKE_BINARY_DIR}" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
-set(uneven "${CMAKE_BINARY_DIR}/uneven_mac")
-compile_mac("${uneven}" fixed_mac PIPELINE_STAGES ${MAC_STAGES} NO_END_REGISTERS)
-add_custom_target(fixed_mac DEPENDS "${uneven}/mac.sv")
-add_sim(NAME uneven_mac TOP gemm MODULE check_gemm RTL_DIR "${uneven}"
-  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${uneven}/mac.sv" sim/uneven_mac.sv
+set(late "${CMAKE_BINARY_DIR}/late_mac")
+compile_mac("${late}" fixed_mac PIPELINE_STAGES ${MAC_STAGES} NO_END_REGISTERS)
+add_custom_target(fixed_mac DEPENDS "${late}/mac.sv")
+add_sim(NAME late_mac TOP gemm MODULE check_gemm RTL_DIR "${late}"
+  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${late}/mac.sv" sim/late_mac.sv
   VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline fixed_mac)
 if(VENDOR_MAC)
   set(vendor_dir "${CMAKE_BINARY_DIR}/vendor")
@@ -174,7 +174,7 @@ set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
-configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
+configure_gemm("${tc_dir}/gemm.sv" TC)
 configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
 # Verilator sees loops between the routers because each has one wide output for unrelated signals.

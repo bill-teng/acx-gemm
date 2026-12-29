@@ -27,9 +27,10 @@ function(xls_compile)
   endif()
   get_filename_component(src_abs "${XLS_SOURCE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
   get_filename_component(stem "${src_abs}" NAME_WE)
-  # A source can import the other modules in its folder.
+  # A source can import the other modules in its folder, and those in dslx/math.
   get_filename_component(src_dir "${src_abs}" DIRECTORY)
-  file(GLOB modules CONFIGURE_DEPENDS "${src_dir}/*.x")
+  set(math_dir "${CMAKE_SOURCE_DIR}/dslx/math")
+  file(GLOB modules CONFIGURE_DEPENDS "${src_dir}/*.x" "${math_dir}/*.x")
   if(NOT XLS_MODULE)
     set(XLS_MODULE "${stem}")
   endif()
@@ -66,7 +67,7 @@ function(xls_compile)
   add_custom_command(
     OUTPUT "${ir}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
-    COMMAND "${XLS_BIN}/ir_converter_main" "--dslx_path=${src_dir}" "--top=${XLS_TOP}" "--output_file=${ir}" "${src_abs}"
+    COMMAND "${XLS_BIN}/ir_converter_main" "--dslx_path=${src_dir}:${math_dir}" "--top=${XLS_TOP}" "--output_file=${ir}" "${src_abs}"
     DEPENDS ${modules} "${XLS_BIN}/ir_converter_main"
     COMMENT "DSLX -> IR (${XLS_TOP} -> ${out_stem}.ir)"
     VERBATIM)
