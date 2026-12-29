@@ -74,6 +74,7 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
     """Queue a job of each size, and check C. Weights reach the `failed` cores as errors.
 
     With `shared_path`, the two readers of a core return their beats on one path.
+    Returns the cycles, and how many DDR4 writes the arbiter saved by merging.
     """
     gen = torch.Generator().manual_seed(seed)
     rng = random.Random(seed)
@@ -255,15 +256,15 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
     assert all(touched) and parallel and early and overlaps
     assert counts == reads, f"made reads {counts}, expected {reads}"
     # The engines send `beats` writes. The arbiter can merge those of different pairs of cores, and
-    # how many it merges depends on timing.
-    if MERGE_WRITES and PAIRS > 1:
-        assert len({address // DC_BYTES for address in memory}) <= ddr_writes < beats
+    # how many it merges depends on the job and on timing.
+    if MERGE_WRITES:
+        assert len({address // DC_BYTES for address in memory}) <= ddr_writes <= beats
     else:
         assert ddr_writes == beats
     cocotb.log.info(
         "%s: %d cycles, %d writes, reads %s", sizes, cycle + 1, ddr_writes, counts
     )
-    return cycle + 1
+    return cycle + 1, beats - ddr_writes
 
 
 async def reset(d):
@@ -328,7 +329,11 @@ async def tc_array(d):
     # Each core gets three rows, or four columns when there is a single row.
     # Memory always stalls at random here, so the limits leave about 10%.
     for size, limit in (((3 * CORES, 3, 97), 1070), ((1, 4 * CORES, 128), 620)):
-        check_cycles(await run(d, [size], 815), limit, stalls=False)
+        cycles, saved = await run(d, [size], 815)
+        check_cycles(cycles, limit, stalls=False)
+        # In these jobs, different pairs write to the same lines at about the same time.
+        if MERGE_WRITES and PAIRS > 1:
+            assert saved > 0
 
 
 # Some cores have nothing to do in the first job. In the others, only the first three cores
