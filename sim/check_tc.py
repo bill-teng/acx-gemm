@@ -67,8 +67,11 @@ def count_reads(m, n, k, addr_a):
     }
 
 
-async def run(d, sizes, seed, failed=()):
-    """Queue a job of each size, and check C. Weights reach the `failed` cores as errors."""
+async def run(d, sizes, seed, failed=(), shared_path=False):
+    """Queue a job of each size, and check C. Weights reach the `failed` cores as errors.
+
+    With `shared_path`, the two readers of a core return their beats on one path.
+    """
     gen = torch.Generator().manual_seed(seed)
     rng = random.Random(seed)
     ddr, gddr, jobs = [], [], []
@@ -110,6 +113,8 @@ async def run(d, sizes, seed, failed=()):
     # Reads in flight on every NAP, and then on DDR4. Each finishes in order.
     pending = [deque() for _ in range(NAPS + 1)]
     sent = set()
+    # Numbers the weight reads of each core, to tell which of two beats belongs to the older read.
+    asked = [0] * CORES
     aws, wds, responses = deque(), deque(), deque()
     touched = [0] * NAPS
     counts = dict.fromkeys(reads, 0)
@@ -125,11 +130,22 @@ async def run(d, sizes, seed, failed=()):
         responding = bool(responses) and responses[0] <= cycle
         d.dc_bvalid.value = responding
         data = valid = 0
+        if shared_path:
+            # A beat holds its path until it is accepted.
+            for core in range(CORES):
+                readers = (2 * core, 2 * core + 1)
+                due = [i for i in readers if pending[i] and pending[i][0][1] <= cycle]
+                if due and not sent.intersection(readers):
+                    sent.add(rng.choice(due))
         for i, queue in enumerate(pending):
             if not queue:
                 continue
-            word, due = queue[0]
-            if i not in sent and (cycle < due or rng.random() < RESPONSE_STALL):
+            word, due = queue[0][:2]
+            if i not in sent and (
+                (shared_path and i < NAPS)
+                or cycle < due
+                or rng.random() < RESPONSE_STALL
+            ):
                 continue
             sent.add(i)
             valid |= 1 << i
@@ -145,6 +161,7 @@ async def run(d, sizes, seed, failed=()):
         def get(name):
             return int(getattr(d, name).value)
 
+        assert get("rready") == (1 << NAPS) - 1
         if get("done"):
             assert get("error") == bool(failed)
             assert not any((*pending, aws, wds, responses))
@@ -153,12 +170,13 @@ async def run(d, sizes, seed, failed=()):
         requests = get("arvalid") & ar
         accepts = (get("rready") | (get("dc_rready") << NAPS)) & valid
         assert not (get("awvalid") | get("wvalid"))
-        for i in list(sent):
+        # In order, so a beat that reader 0 sends now is gone before reader 1 checks what it owes.
+        for i in sorted(sent):
             if field(accepts, i):
-                pending[i].popleft()
+                beat = pending[i].popleft()
                 sent.remove(i)
-            elif i < NAPS and i % 2 and not field(valid, i - 1):
-                early += 1
+                if i < NAPS and i % 2 and pending[i - 1]:
+                    early += pending[i - 1][0][2] <= beat[2]
         if requests:
             aa = get("araddr")
             assert get("arlen") == 0
@@ -177,7 +195,11 @@ async def run(d, sizes, seed, failed=()):
                 if i % 2 == 0 and field(requests, i + 1):
                     parallel += 1
                 word = int.from_bytes(b[offset : offset + 32], "little")
-                pending[i].append((word, cycle + NAP_LATENCY[i % 2]))
+                pending[i].append((word, cycle + NAP_LATENCY[i % 2], asked[i // 2]))
+        for core in range(CORES):
+            offered = field(get("arvalid"), 2 * core, 2)
+            if offered and not offered & ~field(ar, 2 * core, 2):
+                asked[core] += 1
         if rar and get("dc_arvalid"):
             pos = get("dc_araddr")
             assert (
@@ -308,6 +330,13 @@ UNEVEN = [
 async def uneven_jobs(d):
     await reset(d)
     await run(d, UNEVEN, 816)
+
+
+@cocotb.test()
+async def shared_return_path(d):
+    """Either reader of a core may have to wait for the other one's beat."""
+    await reset(d)
+    await run(d, UNEVEN, 818, shared_path=True)
 
 
 @cocotb.test()

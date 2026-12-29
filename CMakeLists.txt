@@ -103,6 +103,13 @@ add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
   SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal
   TARGET_DEPENDS pipeline)
+set(uneven "${CMAKE_BINARY_DIR}/uneven_mac")
+xls_compile(SOURCE dslx/math/mac.x OUTPUT "${uneven}/fixed_mac.sv" MODULE fixed_mac TOP mac
+  PIPELINE_STAGES ${MAC_STAGES})
+add_custom_target(fixed_mac DEPENDS "${uneven}/fixed_mac.sv")
+add_sim(NAME uneven_mac TOP gemm MODULE check_gemm RTL_DIR "${uneven}"
+  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${uneven}/fixed_mac.sv" sim/uneven_mac.sv
+  VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline fixed_mac)
 if(VENDOR_MAC)
   set(vendor_dir "${CMAKE_BINARY_DIR}/vendor")
   get_filename_component(vendor_mac "${VENDOR_MAC}" NAME)

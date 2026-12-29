@@ -19,7 +19,12 @@ def settings(build: Path) -> dict[str, int]:
     return json.loads((build / "settings.json").read_text())
 
 
-def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
+def run(
+    build: Path,
+    name: str,
+    plusargs: Sequence[str] = (),
+    test_filter: str | None = None,
+) -> None:
     path = build / "sim" / f"{name}.json"
     assert path.is_file(), f"Missing {path}; run cmake --build first"
     target = json.loads(path.read_text())
@@ -39,6 +44,7 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
         plusargs=[*(f"+{k}={v}" for k, v in settings(build).items()), *plusargs],
         waves=target["waves"],
         results_xml=str(results),
+        test_filter=test_filter,
     )
 
 
@@ -69,6 +75,10 @@ def test_gemm_array(build):
 
 def test_clocked(build, operator):
     run(build, "clocked", plusargs=[*operator, *cycle_limits(build)])
+
+
+def test_uneven_mac(build):
+    run(build, "uneven_mac", test_filter="full_matrix/case=(tail|state_read_prefill)/")
 
 
 def test_tc(build):
