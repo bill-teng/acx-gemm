@@ -22,7 +22,7 @@ The model assumes a GDDR6 peak of 512 GB/s and memories that never stall. Real m
 
 ## Reading GDDR6 at full speed
 
-Three rules follow from Achronix's guides for [GDDR6 (UG091 v3.2)](https://achronix.com/sites/default/files/docs/Speedster7t_GDDR6_User_Guide_UG091_3.pdf) and [the NoC (UG089 v1.3)](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf). The RTL follows the first one, and the simulated memory checks it.
+Three rules follow from Achronix's guides for [GDDR6 (UG091 v3.2)](https://achronix.com/sites/default/files/docs/Speedster7t_GDDR6_User_Guide_UG091_3.pdf) and [the NoC (UG089 v1.3)](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf). The RTL follows the first two, and the simulated memory checks them.
 
 ### Give every core a channel (done)
 
@@ -38,19 +38,29 @@ address  = control_id[channel] << 33 | (b_base + slot * stride)
 
 `b_base` and `sb_base` are offsets that are the same in every channel. A channel holds 1 GB (UG091, p. 31). The control IDs are not in order, so `tc_array.v.in` has a table. This placement depends on N and on how columns are split, so the host and the engine must use the same rule. If a job splits its columns in units of 32, as one that writes MXINT8 may, B needs a different placement unless N is a multiple of 1,024.
 
-### Read in bursts of 16 beats
+### Read in bursts of 16 beats (done)
 
-A NAP allows 16 reads in flight with one ID (UG089, p. 43). The router uses one ID and reads 32 bytes at a time, which is too little to cover the latency. A burst can have 16 beats (UG089, p. 40), so the same 16 reads then cover 16 times as much.
+A NAP allows 16 reads in flight with one ID (UG089, p. 43). The router uses one ID, and used to read 32 bytes at a time, which is too little to cover the latency. A burst can have 16 beats (UG089, p. 40), so the same 16 reads then cover 16 times as much. A burst ends at a 512-byte line, so it never crosses 4 KB, which AXI forbids.
 
-The guides do not give the latency of a read. This table shows the cycles for all the text layers with 8 rows:
+The guides do not give the latency of a read. This table shows the cycles of the 8-MAC model for all the text layers with 8 rows:
 
-| Latency | 1 beat per read (today) | 4 beats | 16 beats |
+| Latency | 1 beat per read | 4 beats | 16 beats |
 |---:|---:|---:|---:|
 | 45 `clk` (150 ns) | 752,014 | 362,572 | 362,572 |
 | 100 `clk` (333 ns) | 1,614,053 | 450,423 | 365,253 |
 | 200 `clk` (667 ns) | 3,192,595 | 835,886 | 386,376 |
 
-A column of a full segment is 32 beats, so it is one burst for each of the core's two NAPs. The two bursts fill different halves of the column, and neither NAP waits for the other. Weights go straight to a bank that was set aside for them, so a read is never refused.
+Simulations of today's 32 cores, with one MAC each, show the same effect. Only the simulated GDDR6 differs between the rows, and memories never stall:
+
+| Job | Latency | 1 beat per read | Up to 16 beats |
+|---|---:|---:|---:|
+| 1 × 256 × 4096 | 45 `clk` | 2,232 | 1,941 |
+| | 100 `clk` | 4,102 | 1,985 |
+| | 200 `clk` | 7,502 | 2,185 |
+| 8 × 512 × 512 | 45 `clk` | 6,923 | 6,818 |
+| | 200 `clk` | 8,318 | 6,951 |
+
+A column of a full segment is 32 beats, so it is one burst for each of the core's two NAPs if it starts at a 512-byte line. Each NAP has a buffer for all 16 bursts, so a beat is never refused. The two still take turns to send their beats to the core. Once both can deliver at once, the bursts can fill different halves of a column, and neither NAP waits for the other. With K of 512 or less, a column is one burst and one beat of scales, so all bursts go to the same NAP. That does not matter while the core takes one beat per `clk`, but it must change with the next step.
 
 ### Spread the channels over the rows of the NoC
 
@@ -130,7 +140,7 @@ Memory fills the weights and activations on `mlp_clk`, one block per cycle. So a
 | Weights | 8 lanes × 2 banks × 4 columns × 32 blocks × 256 bits | 16 |
 | Activations | 2 banks × 8 rows × 32 blocks × 256 bits | 2 |
 | Sums | 8 lanes × 2 banks × 16 rows × 4 columns × 24 bits | 16 |
-| Weight readers | 2 × 64 beats × 259 bits | 4 |
+| Weight readers | 2 × 256 beats × 259 bits | 4 |
 
 The two banks of sums are separate memories. The MAC reads one on every `mlp_clk` cycle, so a shared memory would leave no cycle to read finished sums for C.
 
@@ -152,11 +162,10 @@ That is 1,216 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, s
 
 ## Order of work
 
-B's scales have moved, every job splits into neighbouring columns, and each core reads B from its own channel. Each part that is left can be tested before the next one starts, and the first two also make sense with one MAC.
+B's scales have moved, every job splits into neighbouring columns, and each core reads B in bursts from its own channel. Each part that is left can be tested before the next one starts, and the first one also makes sense with one MAC.
 
-1. Let a simulated NAP take only 16 reads with one ID, and read B in bursts.
-2. Give weights a read channel of their own, and deliver from both readers at once.
-3. Add the lanes and steps.
-4. Pack C into 64-byte lines, starting from #16.
+1. Give weights a read channel of their own, and deliver from both readers at once.
+2. Add the lanes and steps.
+3. Pack C into 64-byte lines, starting from #16.
 
 Most of these parts change `engine.x` and the simulated memories, so one owner should do them in turn. The block RAM and timing questions need only a lane, so a synthesis run of 8 lanes can start as soon as ACE is available, next to the other parts.

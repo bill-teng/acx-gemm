@@ -4,7 +4,7 @@ from collections import deque
 
 import cocotb
 from cocotb.triggers import Timer
-from memory import tick
+from memory import BURST_BOUNDARY, tick
 
 CORES = int(cocotb.plusargs["num_tc"])
 NAPS = 2 * CORES
@@ -17,6 +17,8 @@ RESPONSE_STALL = 0.15
 DDR_LATENCY = 30
 # The second reader of a core is faster, so its beats arrive before the first reader's.
 NAP_LATENCY = (45, 40)
+NAP_READS = 16  # In flight with one ID (UG089 v1.3, p. 43)
+BURST_BEATS = 16
 # Address bits 36 to 33 of each GDDR6 channel, from GDDR6_0 to GDDR6_7 (UG091 v3.2, p. 28)
 CHANNELS = (12, 13, 4, 5, 0, 1, 8, 9, 15, 14, 7, 6, 3, 2, 11, 10)
 
@@ -34,18 +36,20 @@ class Memories:
 
     `ddr` lists the name, address and bytes of each buffer in DDR4. `gddr` does so for the
     columns of each core in GDDR6. With `shared_path`, the two readers of a core return their
-    beats on one path. Writes to DDR4 are answered after `write_latency` cycles.
+    beats on one path. `latency` is that of the first and the second reader of a core. Writes
+    to DDR4 are answered after `write_latency` cycles.
     """
 
-    def __init__(self, d, rng, ddr, gddr, shared_path, write_latency=DDR_LATENCY):
+    def __init__(self, d, rng, ddr, gddr, shared_path, latency, write_latency):
         self.d, self.rng = d, rng
         self.ddr, self.gddr = ddr, gddr
-        self.shared_path = shared_path
+        self.shared_path, self.latency = shared_path, latency
         self.write_latency = write_latency
-        # Reads in flight on every NAP, and then on DDR4. Each finishes in order.
+        # Beats due on every NAP, and then on DDR4. Each finishes in order.
         self.pending = [deque() for _ in range(NAPS + 1)]
         self.sent = set()
-        # Numbers the weight reads of each core, to tell which of two beats belongs to the older read.
+        self.reads = [0] * NAPS  # in flight
+        # Numbers the reads of each core, to tell which of two beats belongs to the older one.
         self.asked = [0] * CORES
         self.aws, self.wds, self.responses = deque(), deque(), deque()
         # Each byte that was written, those whose response was accepted, and the write beats
@@ -53,9 +57,9 @@ class Memories:
         self.beats = 0
         self.touched = [0] * NAPS
         self.counts = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
-        # How often the two readers of a core ask together, the second is answered first,
-        # and DDR4 has several reads in flight
-        self.parallel = self.early = self.overlaps = 0
+        # How often a reader is answered before the older read of the other one, and DDR4 has
+        # several reads in flight
+        self.early = self.overlaps = 0
 
     def get(self, name):
         return int(getattr(self.d, name).value)
@@ -63,14 +67,15 @@ class Memories:
     def drive(self, cycle):
         """Offer the beats that are due. All channels stall at random."""
         d, rng = self.d, self.rng
-        d.arready.value = rng.getrandbits(NAPS)
+        full = sum((reads == NAP_READS) << i for i, reads in enumerate(self.reads))
+        d.arready.value = rng.getrandbits(NAPS) & ~full
         d.dc_arready.value = rng.random() > READ_STALL
         d.dc_awready.value = rng.random() > WRITE_STALL
         d.dc_wready.value = rng.random() > WRITE_STALL
         d.dc_bvalid.value = bool(self.responses) and self.responses[0][0] <= cycle
         if self.shared_path:
             self.pick_readers(cycle)
-        data = valid = 0
+        data = valid = last = 0
         for i, queue in enumerate(self.pending):
             if not queue:
                 continue
@@ -84,9 +89,10 @@ class Memories:
             self.sent.add(i)
             valid |= 1 << i
             data |= word << (i * 256)
+            last |= (i == NAPS or queue[0][3]) << i
         d.rdata.value = data & ((1 << DATA_BITS) - 1)
         d.rvalid.value = valid & ((1 << NAPS) - 1)
-        d.rlast.value = (1 << NAPS) - 1
+        d.rlast.value = last & ((1 << NAPS) - 1)
         d.dc_rdata.value = data >> DATA_BITS
         d.dc_rvalid.value = valid >> NAPS
         d.dc_rlast.value = 1
@@ -104,42 +110,54 @@ class Memories:
     def finish_reads(self):
         """Drop the beats that the array accepts."""
         accepts = self.get("rready") | (self.get("dc_rready") << NAPS)
-        # In order, so a beat that reader 0 sends now is gone before reader 1 checks what it owes.
-        for i in sorted(self.sent):
+        for i in list(self.sent):
             if field(accepts, i):
                 beat = self.pending[i].popleft()
                 self.sent.remove(i)
-                if i < NAPS and i % 2 and self.pending[i - 1]:
-                    self.early += self.pending[i - 1][0][2] <= beat[2]
+                if i < NAPS:
+                    self.reads[i] -= beat[3]
+                    other = self.pending[i ^ 1]
+                    self.early += bool(other) and other[0][2] < beat[2]
 
     def read_gddr(self, cycle):
         """Accept the reads of B and its scales, which must be for the core that asks."""
         # Nothing may be written to GDDR6.
         assert not (self.get("awvalid") | self.get("wvalid"))
-        valid, ready = self.get("arvalid"), self.get("arready")
-        requests = valid & ready
-        if requests:
-            assert self.get("arlen") == 0
-        addresses = self.get("araddr")
+        requests = self.get("arvalid") & self.get("arready")
+        if not requests:
+            return
+        assert self.get("arid") == 0
+        addresses, lengths = self.get("araddr"), self.get("arlen")
         for i in range(NAPS):
             if not field(requests, i):
                 continue
             address = field(addresses, i, 64)
-            assert address % 32 == 0
-            hits = [b for b in self.gddr[i // 2] if 0 <= address - b[1] < len(b[2])]
+            beats = field(lengths, i, 8) + 1
+            size = 32 * beats
+            assert address % 32 == 0 and beats <= BURST_BEATS
+            assert address % BURST_BOUNDARY + size <= BURST_BOUNDARY
+            hits = [
+                b for b in self.gddr[i // 2] if 0 <= address - b[1] <= len(b[2]) - size
+            ]
             assert len(hits) == 1, f"NAP {i} read {address:#x}"
             ((name, base, buf),) = hits
             offset = address - base
             self.touched[i] += 1
             self.counts[name] += 1
-            self.parallel += i % 2 == 0 and field(requests, i + 1)
-            word = int.from_bytes(buf[offset : offset + 32], "little")
-            due = cycle + NAP_LATENCY[i % 2]
-            self.pending[i].append((word, due, self.asked[i // 2]))
-        for core in range(CORES):
-            offered = field(valid, 2 * core, 2)
-            if offered and not offered & ~field(ready, 2 * core, 2):
-                self.asked[core] += 1
+            self.reads[i] += 1
+            order = self.asked[i // 2]
+            self.asked[i // 2] += 1
+            due = cycle + self.latency[i % 2]
+            for beat in range(beats):
+                word = buf[offset + 32 * beat : offset + 32 * (beat + 1)]
+                self.pending[i].append(
+                    (
+                        int.from_bytes(word, "little"),
+                        due + beat,
+                        order,
+                        beat == beats - 1,
+                    )
+                )
 
     def read_ddr(self, cycle):
         """Accept a read of one DDR4 line, which must hold data of exactly one buffer."""

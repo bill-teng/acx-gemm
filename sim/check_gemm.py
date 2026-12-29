@@ -20,7 +20,9 @@ from memory import (
 
 from reference import gemm, quantize
 
-STALL_SLOWDOWN = 1.65
+# With stalls, the memory picks an ID at random for every beat. So the weights that the MAC needs
+# share the port with those of the next bank.
+STALL_SLOWDOWN = 1.8
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
@@ -338,11 +340,11 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int, int | None]
     if not selected:
         return {
             "tail": ((3, 11, 97), False, FP24, 249),
-            "scale_boundary": ((1, 3, 1057), True, FP24, 455),
+            "scale_boundary": ((1, 3, 1057), True, FP24, 461),
             "state_read_prefill": (shapes(2)["linear.state_read"], False, FP24, 1279),
             "state_read_decode": (shapes(1)["linear.state_read"], True, FP24, 839),
             "weights_proj": (shapes(1)["indexer.weights_proj"], True, FP24, 5431),
-            "tiles": ((67, 33, 1057), False, FP24, 95180),
+            "tiles": ((67, 33, 1057), False, FP24, 95398),
             # One block of K, so that C takes longer to write than to compute
             "mxint8_writes": ((64, 128, 32), False, MXINT8, 10581),
         }
