@@ -89,21 +89,24 @@ To add a kernel, define its 64-byte descriptor in a new header with an unused `k
 
 ## TC32 memory topology
 
-The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS dot lane with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
+The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS multiply-accumulate unit (MAC) with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
 
 | Traffic | Path | Assignment |
 |---|---|---|
 | B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
+| Descriptors | DDR4 Direct Connect | One 64-byte line per job and TC, at queue_base |
 | A activation bytes | DDR4 Direct Connect | Shared 512-bit AXI4 port |
 | A and B E8M0 scales | DDR4 Direct Connect | Separate arrays at sa_base and sb_base |
 | C packed FP24 | DDR4 Direct Connect | Assumed output location, with byte strobes |
 | Remaining 16 horizontal NAPs | Unallocated | No connections in this design |
 
+GDDR6 holds only the B weight bytes. Everything else is in DDR4.
+
 [UG096, pp. 36–37](https://www.achronix.com/sites/default/files/docs/Speedster7t_DDR_User_Guide_UG096_1.pdf#page=36) describes the direct DDR4 port. [UG089, p. 15](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf#page=15) describes the horizontal NAPs. The [VP815 brief, p. 3](https://www.achronix.com/sites/default/files/docs/VectorPath_815_Accelerator_Card_Bittware_PB998_0.pdf#page=3) lists onboard DDR4 and GDDR6.
 
-[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC pair arbitrates its DDR4 requests onto one internal client. [The direct adapter](dslx/core/direct.x) rotates among 16 internal clients and aligns accesses to 64-byte lines. It serves a pair of adjacent halves from one line when possible. One transaction is outstanding on the shared DDR4 interface. Repeated activation and scale reads can limit throughput. There is no cross-TC broadcast cache.
+[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC pair arbitrates its DDR4 requests onto one internal client. [The DDR4 arbiter](dslx/core/ddr4_arbiter.x) rotates among 16 internal clients and aligns accesses to 64-byte lines. It serves a pair of adjacent halves from one line when possible. One transaction is outstanding on the shared DDR4 interface. Repeated activation and scale reads can limit throughput. There is no cross-TC broadcast cache.
 
-Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MLP arithmetic lanes (`lane`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `direct`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
+Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. Every `gemm` has two clocks, and `mlp_clk` always runs at twice the rate of `clk`. `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 
@@ -137,7 +140,7 @@ ctest --test-dir build --output-on-failure
 
 [pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. The project does not require a Bazel source build.
 
-The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [lane.x](dslx/math/lane.x) and [engine.x](dslx/core/engine.x).
+The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the four-port array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [mac.x](dslx/math/mac.x) and [engine.x](dslx/core/engine.x).
 
 ## Arithmetic contract
 
@@ -149,9 +152,13 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 ## Command and memory layout
 
-In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DLANE_STAGES=4` and rebuild. Array ports concatenate slot 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MLP arithmetic lanes run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
+In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4 -DMAC_STAGES=4` and rebuild. Array ports concatenate engine 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MACs run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
-Present a descriptor with `start` while `ready` is high. The engine samples positive 32-bit M, N, K, mode `decode`, and five 64-bit, 32-byte-aligned base addresses. It pulses `done` and reports `error` on invalid commands or failed AXI responses. Partial writes can remain after an error. Wait for ready before reusing a slot. Allocate disjoint ranges and prevent address overflow.
+The engines of an array share one queue of [descriptors](#descriptors). Raise `start` while `ready` is high, with the queue's 64-byte-aligned address on `queue_base` and the number of descriptors on `count`. Every engine reads each descriptor as one two-beat burst and computes its own share of the job. With E engines, engine i takes rows i, i + E, i + 2E and so on. If M is less than both E and N, the engines take columns that way instead. E comes from the build and need not be a power of two.
+
+Each engine runs the queue in order but does not wait for the others between jobs, so a job must not read what another job in the queue writes. `done` rises when every engine has finished. A `gemm` used on its own needs `all_done` tied high.
+
+An engine stops at its first failure. The others finish the queue, then `done` rises with `error`. The engines reject a zero `count`, a misaligned queue, an unknown `kernel`, a `decode` above 1, a nonzero `reserved` field, a zero dimension and a base that is not 32-byte aligned. Failed AXI responses are also errors. Results of earlier descriptors and partial writes can remain after an error. Wait for `ready` before the next `start`. Allocate disjoint ranges and prevent address overflow.
 
 | Base | Storage order | Stride in bytes |
 |---|---|---|
@@ -165,24 +172,26 @@ Pad the final K block with zeros and allocate through the last aligned output be
 
 ## Verification and coverage
 
-The CPU GEMM cases are in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Samples reset after that tile. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
+The CPU GEMM cases are in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Each case starts from reset, and a separate test runs requests back to back without one. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
 
 ```sh
-python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 8
+python -m pytest sim/test_sim.py::test_gemm --op indexer.weights_proj --rows 8
 ```
 
-After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Rerun the default suite to restore its reports. See `build/clocked/performance.json` and `build/rtl/ports.json` for per-request data.
+After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The port sweep uses independent banks, partition sizes from the dispatcher, and per-port synthetic inputs. It measures completed descriptor groups. It does not reconstruct one shared matrix across ports. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
+The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the single engine, the four-port array and TC32 with the default `MAC_STAGES`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+
+The port simulation gives each port its own memory bank. The ports divide each job themselves and write one shared C, which is checked in full. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 
 ## Vendor validation
 
-The exported clocked lane is an XLS behavioral implementation. The synthesis scripts target the device and allow inspection of inferred resources. The XLS ASAP7 delay model partitions logic into stages and supplies no FPGA timing guarantee.
+The exported clocked MAC is an XLS behavioral implementation. The synthesis scripts target the device and allow inspection of inferred resources. The XLS ASAP7 delay model partitions logic into stages and supplies no FPGA timing guarantee.
 
-To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `lane` with the same pins as `build/clocked/lane.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
+To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `mac` with the same pins as `build/clocked/mac.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
 
 ```sh
-cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DVENDOR_LANE=/absolute/path/to/lane.sv
+cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DVENDOR_MAC=/absolute/path/to/mac.sv
 cmake --build build --target vendor_check
 ```
 

@@ -27,6 +27,9 @@ function(xls_compile)
   endif()
   get_filename_component(src_abs "${XLS_SOURCE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
   get_filename_component(stem "${src_abs}" NAME_WE)
+  # A source can import the other modules in its folder.
+  get_filename_component(src_dir "${src_abs}" DIRECTORY)
+  file(GLOB modules CONFIGURE_DEPENDS "${src_dir}/*.x")
   if(NOT XLS_MODULE)
     set(XLS_MODULE "${stem}")
   endif()
@@ -41,7 +44,7 @@ function(xls_compile)
   set(tmp "${out_dir}/${out_stem}.tmp")
 
   set(codegen_deps "${opt}" "${XLS_BIN}/codegen_main")
-  if(XLS_PIPELINE_STAGES)
+  if(DEFINED XLS_PIPELINE_STAGES)
     set(stages_stamp "${out_dir}/${out_stem}.stages")
     file(GENERATE OUTPUT "${stages_stamp}" CONTENT "${XLS_PIPELINE_STAGES}\n")
     list(APPEND codegen_deps "${stages_stamp}")
@@ -60,8 +63,8 @@ function(xls_compile)
   add_custom_command(
     OUTPUT "${ir}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
-    COMMAND "${XLS_BIN}/ir_converter_main" "--top=${XLS_TOP}" "--output_file=${ir}" "${src_abs}"
-    DEPENDS "${src_abs}" "${XLS_BIN}/ir_converter_main"
+    COMMAND "${XLS_BIN}/ir_converter_main" "--dslx_path=${src_dir}" "--top=${XLS_TOP}" "--output_file=${ir}" "${src_abs}"
+    DEPENDS ${modules} "${XLS_BIN}/ir_converter_main"
     COMMENT "DSLX -> IR (${XLS_TOP} -> ${out_stem}.ir)"
     VERBATIM)
 

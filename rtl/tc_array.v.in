@@ -1,0 +1,228 @@
+module gemm_array #(
+  parameter NUM_TC = @NUM_TC@,
+  parameter NAPS = NUM_TC * 2,
+  parameter PAIRS = (NUM_TC + 1) / 2
+)(
+  input wire clk,
+  input wire mlp_clk,
+  input wire rst,
+  input wire start,
+  input wire [63:0] queue_base,
+  input wire [31:0] count,
+  output wire ready,
+  output wire done,
+  output wire error,
+  input wire [NAPS-1:0] arready,
+  input wire [NAPS-1:0] rvalid,
+  input wire [NAPS*256-1:0] rdata,
+  input wire [NAPS*2-1:0] rresp,
+  input wire [NAPS-1:0] rlast,
+  input wire [NAPS-1:0] awready,
+  input wire [NAPS-1:0] wready,
+  input wire [NAPS-1:0] bvalid,
+  input wire [NAPS*2-1:0] bresp,
+  input wire [NAPS-1:0] rid,
+  input wire [NAPS-1:0] bid,
+  output wire [NAPS-1:0] arvalid,
+  output wire [NAPS*64-1:0] araddr,
+  output wire [NAPS*8-1:0] arlen,
+  output wire [NAPS-1:0] rready,
+  output wire [NAPS-1:0] awvalid,
+  output wire [NAPS*64-1:0] awaddr,
+  output wire [NAPS-1:0] wvalid,
+  output wire [NAPS*256-1:0] wdata,
+  output wire [NAPS*32-1:0] wstrb,
+  output wire [NAPS-1:0] bready,
+  output wire [NAPS*3-1:0] arsize,
+  output wire [NAPS*3-1:0] awsize,
+  output wire [NAPS*2-1:0] arburst,
+  output wire [NAPS*2-1:0] awburst,
+  output wire [NAPS*8-1:0] awlen,
+  output wire [NAPS-1:0] wlast,
+  output wire [NAPS-1:0] arid,
+  output wire [NAPS-1:0] awid,
+  output wire [NAPS-1:0] arlock,
+  output wire [NAPS-1:0] awlock,
+  output wire [NAPS*3-1:0] arprot,
+  output wire [NAPS*3-1:0] awprot,
+  output wire [NAPS*4-1:0] arcache,
+  output wire [NAPS*4-1:0] awcache,
+  output wire [NAPS*4-1:0] arqos,
+  output wire [NAPS*4-1:0] awqos,
+  input wire dc_arready,
+  input wire dc_rvalid,
+  input wire [511:0] dc_rdata,
+  input wire [1:0] dc_rresp,
+  input wire dc_rlast,
+  input wire dc_awready,
+  input wire dc_wready,
+  input wire dc_bvalid,
+  input wire [1:0] dc_bresp,
+  input wire [7:0] dc_rid,
+  input wire [7:0] dc_bid,
+  output wire dc_arvalid,
+  output wire [39:0] dc_araddr,
+  output wire dc_rready,
+  output wire dc_awvalid,
+  output wire [39:0] dc_awaddr,
+  output wire dc_wvalid,
+  output wire [511:0] dc_wdata,
+  output wire [63:0] dc_wstrb,
+  output wire dc_bready,
+  output wire [2:0] dc_arsize,
+  output wire [2:0] dc_awsize,
+  output wire [1:0] dc_arburst,
+  output wire [1:0] dc_awburst,
+  output wire [7:0] dc_awlen,
+  output wire dc_wlast,
+  output wire [7:0] dc_arid,
+  output wire [7:0] dc_awid,
+  output wire dc_arlock,
+  output wire dc_awlock,
+  output wire [2:0] dc_arprot,
+  output wire [2:0] dc_awprot,
+  output wire [3:0] dc_arcache,
+  output wire [3:0] dc_awcache,
+  output wire [3:0] dc_arqos,
+  output wire [3:0] dc_awqos,
+  output wire [7:0] dc_arlen
+);
+  assign arsize = {NAPS{3'd5}};
+  assign awsize = {NAPS{3'd5}};
+  assign arburst = {NAPS{2'd1}};
+  assign awburst = {NAPS{2'd1}};
+  assign awlen = {NAPS{8'd0}};
+  assign wlast = {NAPS{1'd1}};
+  assign arid = {NAPS{1'd0}};
+  assign awid = {NAPS{1'd0}};
+  assign arlock = {NAPS{1'd0}};
+  assign awlock = {NAPS{1'd0}};
+  assign arprot = {NAPS{3'd0}};
+  assign awprot = {NAPS{3'd0}};
+  assign arcache = {NAPS{4'd0}};
+  assign awcache = {NAPS{4'd0}};
+  assign arqos = {NAPS{4'd0}};
+  assign awqos = {NAPS{4'd0}};
+  assign dc_arsize = 3'd6;
+  assign dc_awsize = 3'd6;
+  assign dc_arburst = 2'd1;
+  assign dc_awburst = 2'd1;
+  assign dc_awlen = 8'd0;
+  assign dc_wlast = 1'd1;
+  assign dc_arid = 8'd0;
+  assign dc_awid = 8'd0;
+  assign dc_arlock = 1'd0;
+  assign dc_awlock = 1'd0;
+  assign dc_arprot = 3'd0;
+  assign dc_awprot = 3'd0;
+  assign dc_arcache = 4'd0;
+  assign dc_awcache = 4'd0;
+  assign dc_arqos = 4'd0;
+  assign dc_awqos = 4'd0;
+  assign dc_arlen = 8'd0;
+  wire [NUM_TC-1:0] engine_ready, engine_done, engine_error;
+  assign ready = &engine_ready;
+  assign done = &engine_done;
+  assign error = done && |engine_error;
+  // Zero-extend the populated pairs to the arbiter's 16 clients at its input.
+  wire [PAIRS*429-1:0] requests;
+  wire [4255:0] replies;
+  reg [627:0] dc_state;
+  wire [627:0] dc_next;
+  always @(posedge clk) dc_state <= rst ? 628'b0 : dc_next;
+  ddr4_arbiter arbiter(.s(dc_state), .requests(6864'(requests)), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
+    .out({dc_next, replies, {dc_arvalid, dc_araddr, dc_rready, dc_awvalid, dc_awaddr, dc_wvalid, dc_wdata, dc_wstrb, dc_bready}}));
+  genvar i;
+  generate for(i=0;i<PAIRS;i=i+1) begin: pair
+    reg [139:0] s;
+    wire [139:0] ns;
+    always @(posedge clk) s <= rst ? 140'b0 : ns;
+    wire [428:0] q [0:1];
+    wire [265:0] p [0:1];
+    wire [1:0] w;
+    wire [265:0] g_in [0:3];
+    wire [428:0] g_out [0:3];
+    for (genvar j=0; j<2; j=j+1) begin: lane
+      localparam integer TC = 2*i+j;
+      if (TC < NUM_TC) begin: present
+        gemm #(.INDEX(TC), .ENGINES(NUM_TC)) core(
+          .clk(clk),
+          .mlp_clk(mlp_clk),
+          .rst(rst),
+          .rid(1'b0),
+          .bid(1'b0),
+          .weight(w[j]),
+          .start(start),
+          .queue_base(queue_base),
+          .count(count),
+          .all_done(done),
+          .ready(engine_ready[TC]),
+          .done(engine_done[TC]),
+          .error(engine_error[TC]),
+          .arsize(),
+          .awsize(),
+          .arburst(),
+          .awburst(),
+          .awlen(),
+          .wlast(),
+          .arid(),
+          .awid(),
+          .arlock(),
+          .awlock(),
+          .arprot(),
+          .awprot(),
+          .arcache(),
+          .awcache(),
+          .arqos(),
+          .awqos(),
+          .bready(q[j][0]),
+          .wstrb(q[j][1 +: 32]),
+          .wdata(q[j][33 +: 256]),
+          .wvalid(q[j][289]),
+          .awaddr(q[j][290 +: 64]),
+          .awvalid(q[j][354]),
+          .rready(q[j][355]),
+          .arlen(q[j][356 +: 8]),
+          .araddr(q[j][364 +: 64]),
+          .arvalid(q[j][428]),
+          .bresp(p[j][0 +: 2]),
+          .bvalid(p[j][2]),
+          .wready(p[j][3]),
+          .awready(p[j][4]),
+          .rlast(p[j][5]),
+          .rresp(p[j][6 +: 2]),
+          .rdata(p[j][8 +: 256]),
+          .rvalid(p[j][264]),
+          .arready(p[j][265])
+        );
+        for (genvar k=0; k<2; k=k+1) begin: reader
+          localparam integer NAP = 2*TC+k;
+          assign g_in[2*j+k] = {arready[NAP], rvalid[NAP], rdata[NAP*256 +: 256],
+            rresp[NAP*2 +: 2], rlast[NAP], awready[NAP], wready[NAP], bvalid[NAP],
+            bresp[NAP*2 +: 2]};
+          assign {arvalid[NAP], araddr[NAP*64 +: 64], arlen[NAP*8 +: 8], rready[NAP],
+            awvalid[NAP], awaddr[NAP*64 +: 64], wvalid[NAP], wdata[NAP*256 +: 256],
+            wstrb[NAP*32 +: 32], bready[NAP]} = g_out[2*j+k];
+        end
+      end else begin: absent
+        assign q[j] = 429'b0;
+        assign w[j] = 1'b0;
+        assign g_in[2*j] = 266'b0;
+        assign g_in[2*j+1] = 266'b0;
+      end
+    end
+    fabric router(
+      .s(s),
+      .q0(q[0]),
+      .q1(q[1]),
+      .w0(w[0]),
+      .w1(w[1]),
+      .d(replies[i*266 +: 266]),
+      .g0(g_in[0]),
+      .g1(g_in[1]),
+      .g2(g_in[2]),
+      .g3(g_in[3]),
+      .out({ns, p[0], p[1], requests[i*429 +: 429], g_out[0], g_out[1], g_out[2], g_out[3]})
+    );
+  end endgenerate
+endmodule

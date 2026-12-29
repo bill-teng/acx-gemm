@@ -1,0 +1,115 @@
+@GEMM_DEFINES@module gemm #(
+    parameter [31:0] INDEX = 0,
+    parameter [31:0] ENGINES = 1
+)(
+    input wire clk,
+    // Always runs at twice the rate of clk.
+    input wire mlp_clk,
+    input wire rst,
+    input wire start,
+    input wire [63:0] queue_base,
+    input wire [31:0] count,
+    input wire all_done,
+    input wire arready,
+    input wire rvalid,
+    input wire [255:0] rdata,
+    input wire [1:0] rresp,
+    input wire rlast,
+    input wire awready,
+    input wire wready,
+    input wire bvalid,
+    input wire [1:0] bresp,
+    input wire rid,
+    input wire bid,
+    output wire ready,
+    // done depends only on state. Verilator treats the engine's whole output as one signal,
+    // so it sees a loop through all_done.
+    /* verilator lint_off UNOPTFLAT */
+    output wire done,
+    /* verilator lint_on UNOPTFLAT */
+    output wire error,
+    output wire arvalid,
+    output wire [63:0] araddr,
+    output wire [7:0] arlen,
+    output wire rready,
+    output wire awvalid,
+    output wire [63:0] awaddr,
+    output wire wvalid,
+    output wire [255:0] wdata,
+    output wire [31:0] wstrb,
+    output wire bready,
+`ifdef GEMM_TC
+    output wire weight,
+`endif
+    output wire [2:0] arsize,
+    output wire [2:0] awsize,
+    output wire [1:0] arburst,
+    output wire [1:0] awburst,
+    output wire [7:0] awlen,
+    output wire wlast,
+    output wire arid,
+    output wire awid,
+    output wire arlock,
+    output wire awlock,
+    output wire [2:0] arprot,
+    output wire [2:0] awprot,
+    output wire [3:0] arcache,
+    output wire [3:0] awcache,
+    output wire [3:0] arqos,
+    output wire [3:0] awqos
+);
+  reg [4095:0] state;
+  wire [4095:0] next_state;
+  always @(posedge clk) state <= rst ? 4096'b0 : next_state;
+  wire valid, launch;
+  reg req_toggle;
+  reg req_mlp_d1, req_mlp_d2;
+  wire mac_in_valid = req_mlp_d1 ^ req_mlp_d2;
+  wire mac_out_valid;
+  wire [23:0] mac_out;
+  reg resp_toggle;
+  reg [23:0] resp_data;
+  always @(posedge mlp_clk) begin
+    req_mlp_d1 <= rst ? 1'b0 : req_toggle;
+    req_mlp_d2 <= rst ? 1'b0 : req_mlp_d1;
+    resp_toggle <= rst ? 1'b0 : resp_toggle ^ mac_out_valid;
+    if (rst) resp_data <= 24'b0;
+    else if (mac_out_valid) resp_data <= mac_out;
+  end
+  reg resp_clk_d1, resp_clk_d2;
+  reg [23:0] result;
+  always @(posedge clk) begin
+    req_toggle <= rst ? 1'b0 : req_toggle ^ launch;
+    resp_clk_d1 <= rst ? 1'b0 : resp_toggle;
+    resp_clk_d2 <= rst ? 1'b0 : resp_clk_d1;
+    result <= rst ? 24'b0 : resp_data;
+  end
+  assign valid = resp_clk_d1 ^ resp_clk_d2;
+  mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
+    .out(mac_out),
+    .a(state[4095:3840]), .b(state[3839:3584]),
+    .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]));
+  engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
+    .result(result), .result_valid(valid),
+    .out({next_state, {ready, done, error}, {arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}, launch
+`ifdef GEMM_TC
+      , weight
+`endif
+    }));
+  assign arsize = 3'd5;
+  assign awsize = 3'd5;
+  assign arburst = 2'd1;
+  assign awburst = 2'd1;
+  assign awlen = 8'd0;
+  assign wlast = 1'd1;
+  assign arid = 1'd0;
+  assign awid = 1'd0;
+  assign arlock = 1'd0;
+  assign awlock = 1'd0;
+  assign arprot = 3'd0;
+  assign awprot = 3'd0;
+  assign arcache = 4'd0;
+  assign awcache = 4'd0;
+  assign arqos = 4'd0;
+  assign awqos = 4'd0;
+endmodule
