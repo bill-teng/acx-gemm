@@ -22,7 +22,7 @@ uv pip install --python .venv/bin/python --group check
 source .venv/bin/activate
 ```
 
-The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The checks run offline and leave `uv.lock` unchanged.
+The `check` group in [pyproject.toml](pyproject.toml) includes tox, `lint`, and `test`. To run without activating the environment, use `.venv/bin/tox`. Repeat the install command when dependencies change. The first run installs cppcheck. After that, the checks run offline. They leave `uv.lock` unchanged.
 
 ### Agent Stop hooks
 
@@ -42,7 +42,7 @@ To run the same checks yourself, use this command from the repository root:
 .venv/bin/tox -e check,aislop
 ```
 
-Use `-e check` or `-e aislop` to run only one. The `aislop` environment needs Node.js 20 or newer and the [aislop](https://github.com/scanaislop/aislop) CLI on the PATH, which `npm install -g aislop@0.25.1` installs.
+Use `-e check` or `-e aislop` to run only one. The `aislop` environment needs Node.js 20 or newer and the [aislop](https://github.com/scanaislop/aislop) CLI on the PATH, which `npm install -g aislop@0.25.1` installs. It also needs [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html). tox uses it to install [cppcheck](https://cppcheck.sourceforge.io), which aislop uses to check the C++, into the `acx-gemm` environment that the simulations also use.
 
 ## Descriptors
 
