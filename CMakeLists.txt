@@ -174,7 +174,7 @@ set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
-configure_gemm("${tc_dir}/gemm.sv" CLOCKED)
+configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
 configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
 # Verilator sees loops between the routers because each has one wide output for unrelated signals.

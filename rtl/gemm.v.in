@@ -24,6 +24,17 @@
     input wire [1:0] bresp,
     input wire [2:0] rid,
     input wire bid,
+`ifdef GEMM_TC
+    // The two readers of B. Elsewhere B comes over the bus above.
+    input wire [1:0] b_arready,
+    input wire [1:0] b_rvalid,
+    input wire [511:0] b_rdata,
+    input wire [3:0] b_rresp,
+    input wire [1:0] b_rlast,
+    output wire [1:0] b_arvalid,
+    output wire [127:0] b_araddr,
+    output wire [15:0] b_arlen,
+`endif
     output wire ready,
     // done depends only on state. Verilator treats the engine's whole output as one signal,
     // so it sees a loop through all_done.
@@ -66,46 +77,62 @@
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
 
   // Weights, activations and partial sums each have one or two banks. With two, the engine fills
-  // one while the MAC uses the other.
-  wire fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank;
-  wire [3:0] fill_column;
+  // one while the MAC uses the other. Each reader of B fills its own half of the weights.
+`ifndef GEMM_TC
+  wire [1:0] b_arready = 2'b0, b_rvalid = 2'b0, b_rlast = 2'b0;
+  wire [3:0] b_rresp = 4'b0;
+  wire [511:0] b_rdata = {2{rdata}};
+  wire [1:0] b_arvalid;
+  wire [127:0] b_araddr;
+  wire [15:0] b_arlen;
+`endif
+  wire [1:0] fill_weights, fill_weight_scales;
+  wire [8:0] fill_place0, fill_place1, weight_place;
+  wire fill_acts, fill_act_scales, fill_bank;
   wire [4:0] fill_block;
-  wire issue, from_zero, weight_bank, act_bank;
+  wire issue, from_zero, weight_half, act_bank;
   wire [4:0] block;
   wire [10:0] place, result_place, word_place;
   wire result_valid;
   wire [23:0] result;
-  reg [255:0] weights [0:BANKS*512-1];
-  reg [255:0] weight_scales [0:BANKS*16-1];
+  reg [255:0] weights0 [0:BANKS*256-1];
+  reg [255:0] weights1 [0:BANKS*256-1];
+  reg [255:0] weight_scales0 [0:BANKS*8-1];
+  reg [255:0] weight_scales1 [0:BANKS*8-1];
   reg [255:0] acts [0:BANKS*32-1];
   reg [255:0] act_scales [0:BANKS-1];
   reg [23:0] sums0 [0:TILE_ROWS*16-1];
   reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*16 : 1)-1];
-  reg [255:0] a, b, a_scales, b_scales;
+  reg [255:0] a, b0, b1, a_scales, b_scales;
   reg [23:0] sum0, sum1;
   reg [4:0] mac_block;
-  reg mac_bank, mac_from_zero, word_bank;
+  reg mac_half, mac_bank, mac_from_zero, word_bank;
   // The top bits of an address are always zero if its buffer is smaller.
   /* verilator lint_off WIDTHTRUNC */
   always @(posedge clk) begin
-    if (fill_weights) weights[{fill_bank, fill_column, fill_block}] <= rdata;
-    if (fill_weight_scales) weight_scales[{fill_bank, fill_column}] <= rdata;
+    if (fill_weights[0]) weights0[fill_place0] <= b_rdata[0 +: 256];
+    if (fill_weights[1]) weights1[fill_place1] <= b_rdata[256 +: 256];
+    if (fill_weight_scales[0]) weight_scales0[fill_place0[8:5]] <= b_rdata[0 +: 256];
+    if (fill_weight_scales[1]) weight_scales1[fill_place1[8:5]] <= b_rdata[256 +: 256];
     if (fill_acts) acts[{fill_bank, fill_block}] <= rdata;
     if (fill_act_scales) act_scales[fill_bank] <= rdata;
     if (result_valid && !result_place[10]) sums0[result_place[9:0]] <= result;
     if (result_valid && result_place[10]) sums1[result_place[9:0]] <= result;
-    b <= weights[{weight_bank, place[3:0], block}];
-    b_scales <= weight_scales[{weight_bank, place[3:0]}];
+    b0 <= weights0[weight_place];
+    b1 <= weights1[weight_place];
+    b_scales <= weight_place[4] ? weight_scales1[weight_place[8:5]] : weight_scales0[weight_place[8:5]];
     a <= acts[{act_bank, block}];
     a_scales <= act_scales[act_bank];
     sum0 <= sums0[issue && !place[10] ? place[9:0] : word_place[9:0]];
     sum1 <= sums1[issue && place[10] ? place[9:0] : word_place[9:0]];
     mac_block <= block;
+    mac_half <= weight_half;
     mac_bank <= place[10];
     mac_from_zero <= from_zero;
     word_bank <= word_place[10];
   end
   /* verilator lint_on WIDTHTRUNC */
+  wire [255:0] b = mac_half ? b1 : b0;
   wire [7:0] sa = a_scales[8*mac_block +: 8];
   wire [7:0] sb = b_scales[8*mac_block +: 8];
   wire [23:0] acc = mac_from_zero ? 24'b0 : mac_bank ? sum1 : sum0;
@@ -163,11 +190,15 @@
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}),
     .settings({TILE_ROWS, BANKS}), .all_done(all_done),
     .bus({arready, rvalid, rdata, rresp, rlast, rid, awready, wready, bvalid, bresp}),
+    .ports({b_arready[1], b_rvalid[1], b_rresp[3:2], b_rlast[1],
+      b_arready[0], b_rvalid[0], b_rresp[1:0], b_rlast[0]}),
     .result_valid(result_valid), .word(word),
     .out({next_state, {ready, done, error, sharers, absent},
       {arvalid, araddr, arlen, arid, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready},
-      {fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank, fill_column, fill_block,
-       issue, from_zero, weight_bank, act_bank, block, place, result_place, word_place}}));
+      {b_arvalid[1], b_araddr[127:64], b_arlen[15:8], b_arvalid[0], b_araddr[63:0], b_arlen[7:0]},
+      {fill_weights, fill_weight_scales, fill_place1, fill_place0, fill_acts, fill_act_scales,
+       fill_bank, fill_block, issue, from_zero, weight_half, weight_place, act_bank, block, place,
+       result_place, word_place}}));
   assign arsize = 3'd5;
   assign awsize = 3'd5;
   assign arburst = 2'd1;

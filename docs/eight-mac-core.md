@@ -50,17 +50,17 @@ The guides do not give the latency of a read. This table shows the cycles of the
 | 100 `clk` (333 ns) | 1,614,053 | 450,423 | 365,253 |
 | 200 `clk` (667 ns) | 3,192,595 | 835,886 | 386,376 |
 
-Simulations of today's 32 cores, with one MAC each, show the same effect. Only the simulated GDDR6 differs between the rows, and memories never stall:
+Simulations of 32 cores with one MAC each show the same effect. The last column adds the weight path below. Memories never stall:
 
-| Job | Latency | 1 beat per read | Up to 16 beats |
-|---|---:|---:|---:|
-| 1 × 256 × 4096 | 45 `clk` | 2,232 | 1,941 |
-| | 100 `clk` | 4,102 | 1,985 |
-| | 200 `clk` | 7,502 | 2,185 |
-| 8 × 512 × 512 | 45 `clk` | 6,923 | 6,818 |
-| | 200 `clk` | 8,318 | 6,951 |
+| Job | Latency | 1 beat per read | Up to 16 beats | Both NAPs at once |
+|---|---:|---:|---:|---:|
+| 1 × 256 × 4096 | 45 `clk` | 2,232 | 1,941 | 1,705 |
+| | 100 `clk` | 4,102 | 1,985 | 1,760 |
+| | 200 `clk` | 7,502 | 2,185 | 1,932 |
+| 8 × 512 × 512 | 45 `clk` | 6,923 | 6,818 | 6,686 |
+| | 200 `clk` | 8,318 | 6,951 | 6,842 |
 
-A column of a full segment is 32 beats, so it is one burst for each of the core's two NAPs if it starts at a 512-byte line. Each NAP has a buffer for all 16 bursts, so a beat is never refused. The two still take turns to send their beats to the core. Once both can deliver at once, the bursts can fill different halves of a column, and neither NAP waits for the other. With K of 512 or less, a column is one burst and one beat of scales, so all bursts go to the same NAP. That does not matter while the core takes one beat per `clk`, but it must change with the next step.
+A column of a full segment is 32 beats, so it is one burst for each of the core's two NAPs if it starts at a 512-byte line. The NAPs take turns by 512-byte lines, and each fills a half of the weight buffer of its own. So neither waits for the other, and a beat is never refused.
 
 ### Spread the channels over the rows of the NoC
 
@@ -68,10 +68,10 @@ There are 64 NAPs on 8 rows of the NoC, and at full speed each row carries 512 G
 
 ## Changes to the data paths
 
-Eight MACs on top of the original data paths would mostly wait. Each of these limits holds them back on its own. The first and the last are fixed.
+Eight MACs on top of the original data paths would mostly wait. Each of these limits holds them back on its own. All but the third are fixed.
 
 1. **B's scales are in GDDR6 (done).** They were in DDR4. The cores read one scale byte for every 32 weight bytes. At full GDDR6 speed that is about 53 bytes per `clk`, and DDR4 moves 64 for everything. A core also reads its scales one 32-byte beat at a time, which would waste half of each line. With the scales in DDR4, 8 rows would keep the MACs 41% busy instead of 76%.
-2. **Weights get both readers and a read channel of their own.** The pair router passes on one 32-byte beat per `clk`, 60% of the peak. Over the text layers, that costs 61% more time with 1 row and 52% with 8. The engine also has one address channel for DDR4 and GDDR6.
+2. **Weights get both readers and a read channel of their own (done).** The pair router used to pass on one 32-byte beat per `clk`, 60% of the peak. Over the text layers, that would cost 61% more time with 1 row and 52% with 8. The engine also had one address channel for DDR4 and GDDR6. Now a simulated core takes 1.66 beats per `clk` while it fills a bank, and its share of GDDR6 is 1.67. It keeps that rate with a latency of 200 `clk`.
 3. **C is written in 64-byte lines.** Today every 3-byte value takes a DDR4 write of its own. That alone holds 8 rows to 39%. #16 packs values into 32-byte beats and can merge beats in the arbiter, so it is the place to start. A core owns neighbouring columns, so its values already share lines. A job that writes C as MXINT8 does not need this.
 4. **Every job splits by columns (done).** A job with 32 rows or more used to split by rows. Each core then read all of B, and DDR4 had to send different rows to each core. With one rule, B has one placement, and DDR4 sends each line of A once. Jobs with many rows and few columns got slower. Without memory stalls, 128 × 64 × 256 went from 9,946 to 13,710 cycles, and 96 × 3 × 97 from 847 to 3,679, because 3 columns occupy only 3 cores.
 
@@ -89,7 +89,7 @@ Both shapes use each weight for 8 rows. They differ in what the 8 MACs of a core
 | 12 rows, MACs busy | 72% | 94% |
 | All text layers, 9 rows | 561,337 `clk` | 386,704 `clk` |
 | All text layers, 12 rows | 576,306 `clk` | 463,218 `clk` |
-| Block RAMs per core, calculated | 30 | 38 |
+| Block RAMs per core, calculated | 26 | 34 |
 
 The two take the same time at 8 and 16 rows. Row lanes work on 8 rows at a time, so 9 rows take two passes and the second is almost empty. Column lanes take one row at a time, so no row count leaves lanes empty. They need the columns of a core to fill the lanes instead. That holds for N = 4096, where a core has 128 columns.
 
@@ -125,10 +125,10 @@ struct Share {
 
 | Module | Owns | Does not know |
 |---|---|---|
-| `engine.x` | The order of steps, all addresses, the core's GDDR6 channel, which banks are full | Data, `mlp_clk`, lanes |
+| `engine.x` | The order of steps, all addresses, the reads in flight of both NAPs, the core's GDDR6 channel, which banks are full | Data, `mlp_clk`, lanes |
 | `lane.v.in` (new, 8 per core) | The weights, scales and sums of its 4 columns per tile, and one MAC | Rows, tiles, memory |
 | `gemm.v.in` | The activations, and turning a step into two `mlp_clk` cycles | The order of steps |
-| `fabric.x` | Delivering B and its scales from both readers | The order of steps |
+| `fabric.x` | Connecting two cores to DDR4 | B and its scales |
 | `ddr4_arbiter.x` | Sending each line of A to the cores that share it, and merging writes of C | B and its scales |
 
 Every sum has one owner, its lane. Today a result crosses to `clk` before it is stored. In this design it stays on `mlp_clk`, and only a count of finished steps crosses.
@@ -140,11 +140,12 @@ Memory fills the weights and activations on `mlp_clk`, one block per cycle. So a
 | Weights | 8 lanes × 2 banks × 4 columns × 32 blocks × 256 bits | 16 |
 | Activations | 2 banks × 8 rows × 32 blocks × 256 bits | 2 |
 | Sums | 8 lanes × 2 banks × 16 rows × 4 columns × 24 bits | 16 |
-| Weight readers | 2 × 256 beats × 259 bits | 4 |
 
 The two banks of sums are separate memories. The MAC reads one on every `mlp_clk` cycle, so a shared memory would leave no cycle to read finished sums for C.
 
-That is 1,216 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, so the total is 2,240 of 2,560, or 88%. That is high enough to make placement hard. The sums are the first place to save. The lanes run in step and use the same address, so a bank of 8 lanes fits in 2 block RAMs of 144 bits instead of 8 separate ones. That saves 384 and brings the total to 1,856, or 73%, but the lanes then have to sit near a shared memory. These counts are calculated, and the figure of 2,560 needs a check against the data sheet.
+The NAPs need no buffers of their own, because the weights have room for every beat.
+
+That is 1,088 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, so the total is 2,112 of 2,560, or 83%. That is high enough to make placement hard. The sums are the first place to save. The lanes run in step and use the same address, so a bank of 8 lanes fits in 2 block RAMs of 144 bits instead of 8 separate ones. That saves 384 and brings the total to 1,728, or 68%, but the lanes then have to sit near a shared memory. These counts are calculated, and the figure of 2,560 needs a check against the data sheet.
 
 ## Evidence
 
@@ -162,10 +163,9 @@ That is 1,216 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, s
 
 ## Order of work
 
-B's scales have moved, every job splits into neighbouring columns, and each core reads B in bursts from its own channel. Each part that is left can be tested before the next one starts, and the first one also makes sense with one MAC.
+B's scales have moved, every job splits into neighbouring columns, and each core reads B in bursts from its own channel, with both NAPs at once. Each part that is left can be tested before the next one starts.
 
-1. Give weights a read channel of their own, and deliver from both readers at once.
-2. Add the lanes and steps.
-3. Pack C into 64-byte lines, starting from #16.
+1. Add the lanes and steps.
+2. Pack C into 64-byte lines, starting from #16.
 
 Most of these parts change `engine.x` and the simulated memories, so one owner should do them in turn. The block RAM and timing questions need only a lane, so a synthesis run of 8 lanes can start as soon as ACE is available, next to the other parts.
