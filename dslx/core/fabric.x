@@ -10,16 +10,13 @@ type Grant = ddr4_arbiter::Grant;
 type Reply = ddr4_arbiter::Reply;
 type WriteReply = ddr4_arbiter::WriteReply;
 
-struct Sent {
-    pair: bool,
-    id: u3,
-}
+// A NAP allows 16 reads in flight with one ID (UG089 v1.3, p. 43), and all of ours have ID 0.
+const MOST_READS = u6:32;
 
-// The reads of weights and their scales of one TC. A pair of beats comes from both readers at once.
+// The reads of weights and their scales of one TC, up to MOST_READS in flight. The two readers take
+// turns, so the low bit of a read's place in `ids` tells which one has it.
 struct Weights {
-    ar0_done: bool, ar1_done: bool,
-    sent: Sent[64], oldest: u6, reads: u7,
-    second_beat: bool,
+    ids: u3[32], oldest: u5, reads: u6,
 }
 
 // A line from DDR4 for one TC or both.
@@ -28,7 +25,7 @@ struct Line {
     tcs: bool[2],
 }
 
-// Exact width = 1592 bits to match tc_array.v.in.
+// Exact width = 1262 bits to match tc_array.v.in.
 pub struct State {
     weights: Weights[2],
     // With two banks, one line goes to its TCs while the next one arrives.
@@ -39,48 +36,36 @@ pub struct State {
 fn is_weights(id: u3) -> bool { id as u1 as bool }
 
 fn has_response(s: Weights, g0: MasterIn, g1: MasterIn) -> bool {
-    s.reads != u7:0 && if s.second_beat { g1.rvalid } else { g0.rvalid }
+    s.reads != u6:0 && if s.oldest as u1 as bool { g1.rvalid } else { g0.rvalid }
 }
 
-// Splits these reads of a TC between its two readers, and merges their responses in order.
+// Gives the reads of a TC to its two readers in turn, and returns their beats in the same order.
 fn read_weights(
     s: Weights, q: MasterOut, takes: bool, g0: MasterIn, g1: MasterIn,
 ) -> (Weights, MasterIn, MasterOut, MasterOut) {
-    let pair = q.arlen != u8:0;
-    let wants = q.arvalid && is_weights(q.arid) && s.reads != u7:64;
-    let ar0 = wants && !s.ar0_done;
-    let ar1 = wants && pair && !s.ar1_done;
-    let ar0_done = s.ar0_done || g0.arready;
-    let ar1_done = !pair || s.ar1_done || g1.arready;
-    let sent = wants && ar0_done && ar1_done;
+    let newest = s.oldest + (s.reads as u5);
+    let asks = newest as u1 as bool;
+    let wants = q.arvalid && is_weights(q.arid) && s.reads != MOST_READS;
+    let sent = wants && if asks { g1.arready } else { g0.arready };
 
-    let current = s.sent[s.oldest];
-    let ends_read = s.second_beat || !current.pair;
-    let done = takes && ends_read;
+    let answers = s.oldest as u1 as bool;
+    let from = if answers { g1 } else { g0 };
+    let done = takes && from.rlast;
     let next = Weights {
-        ar0_done: wants && !sent && ar0_done,
-        ar1_done: wants && !sent && pair && ar1_done,
-        sent: if sent {
-            update(s.sent, s.oldest + (s.reads as u6), Sent { pair, id: q.arid })
-        } else { s.sent },
-        oldest: s.oldest + (done as u6),
-        reads: s.reads + (sent as u7) - (done as u7),
-        second_beat: if takes { !ends_read } else { s.second_beat },
+        ids: if sent { update(s.ids, newest, q.arid) } else { s.ids },
+        oldest: s.oldest + (done as u5),
+        reads: s.reads + (sent as u6) - (done as u6),
     };
-    let from = if s.second_beat { g1 } else { g0 };
     let reply = MasterIn {
-        arready: sent, rvalid: takes, rdata: from.rdata,
-        rresp: if from.rlast { from.rresp } else { u2:2 },
-        rlast: ends_read, rid: current.id, ..zero!<MasterIn>()
+        arready: sent, rvalid: takes, rdata: from.rdata, rresp: from.rresp, rlast: from.rlast,
+        rid: s.ids[s.oldest], ..zero!<MasterIn>()
     };
-    let to0 = MasterOut {
-        arvalid: ar0, araddr: q.araddr, rready: takes && !s.second_beat, ..zero!<MasterOut>()
-    };
-    let to1 = MasterOut {
-        arvalid: ar1, araddr: q.araddr + u64:32, rready: takes && s.second_beat,
-        ..zero!<MasterOut>()
-    };
-    (next, reply, to0, to1)
+    let to = MasterOut { araddr: q.araddr, arlen: q.arlen, ..zero!<MasterOut>() };
+    (
+        next, reply,
+        MasterOut { arvalid: wants && !asks, rready: takes && !answers, ..to },
+        MasterOut { arvalid: wants && asks, rready: takes && answers, ..to },
+    )
 }
 
 // Lets the TC that did not go last go first.
@@ -159,4 +144,20 @@ pub fn fabric(
 }
 
 #[test]
-fn test_state_matches_the_register() { assert_eq(bit_count<State>(), u32:1592); }
+fn test_state_matches_the_register() { assert_eq(bit_count<State>(), u32:1262); }
+
+#[test]
+fn test_readers_take_turns_and_have_16_reads_each() {
+    let q = MasterOut { arvalid: true, arid: u3:1, arlen: u8:15, ..zero!<MasterOut>() };
+    let ready = MasterIn { arready: true, ..zero!<MasterIn>() };
+    let (s, asked) = for (_, (s, asked)) in u32:0..u32:40 {
+        let (s, _, to0, to1) = read_weights(s, q, false, ready, ready);
+        (s, [asked[0] + to0.arvalid as u32, asked[1] + to1.arvalid as u32])
+    }((zero!<Weights>(), u32[2]:[0, 0]));
+    assert_eq(asked, u32[2]:[16, 16]);
+    // The last beat of the oldest read makes room for one more.
+    let last = MasterIn { rvalid: true, rlast: true, ..ready };
+    let (s, _, _, _) = read_weights(s, q, true, last, ready);
+    let (_, reply, to0, to1) = read_weights(s, q, false, ready, ready);
+    assert_eq((reply.arready, to0.arvalid, to1.arvalid), (true, true, false));
+}

@@ -1,5 +1,6 @@
-// Holds the beats of one NAP until the router takes them. The router has at most 64 weight reads in
-// flight and frees one only when it takes its last beat, so 64 entries are always enough.
+// Holds the beats of one NAP until the router takes them. The router has at most 16 reads of up to
+// 16 beats in flight on each NAP, and frees one only when it takes its last beat. So 256 entries are
+// always enough.
 module read_buffer(
   input wire clk,
   input wire rst,
@@ -9,20 +10,20 @@ module read_buffer(
   output wire valid,
   output wire [258:0] head
 );
-  reg [258:0] beats [0:63];
-  reg [6:0] written, taken;
+  reg [258:0] beats [0:255];
+  reg [8:0] written, taken;
   always @(posedge clk) begin
-    if (push) beats[written[5:0]] <= beat;
+    if (push) beats[written[7:0]] <= beat;
     if (rst) begin
-      written <= 7'b0;
-      taken <= 7'b0;
+      written <= 9'b0;
+      taken <= 9'b0;
     end else begin
-      if (push) written <= written + 7'd1;
-      if (pop) taken <= taken + 7'd1;
+      if (push) written <= written + 9'd1;
+      if (pop) taken <= taken + 9'd1;
     end
   end
   assign valid = written != taken;
-  assign head = beats[taken[5:0]];
+  assign head = beats[taken[7:0]];
 endmodule
 module gemm_array #(
   parameter NUM_TC = @NUM_TC@,
@@ -179,9 +180,9 @@ module gemm_array #(
     assign requests[i*387 +: 387] = 387'b0;
   end endgenerate
   generate for(i=0;i<PAIRS;i=i+1) begin: pair
-    reg [1591:0] s;
-    wire [1591:0] ns;
-    always @(posedge clk) s <= rst ? 1592'b0 : ns;
+    reg [1261:0] s;
+    wire [1261:0] ns;
+    always @(posedge clk) s <= rst ? 1262'b0 : ns;
     wire [431:0] q0;
     wire [268:0] p0;
     wire [6:0] share0;

@@ -10,7 +10,9 @@ from memory import BEAT_BYTES, DESCRIPTOR_BYTES, QUEUE, Memory, serve, tick
 
 from reference import gemm, quantize
 
-STALL_SLOWDOWN = 1.65
+# With stalls, the memory picks an ID at random for every beat. So the weights that the MAC needs
+# share the port with those of the next bank.
+STALL_SLOWDOWN = 1.8
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
@@ -289,11 +291,11 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
     if not selected:
         return {
             "tail": ((3, 11, 97), False, 249),
-            "scale_boundary": ((1, 3, 1057), True, 455),
+            "scale_boundary": ((1, 3, 1057), True, 461),
             "state_read_prefill": (shapes(2)["linear.state_read"], False, 1165),
             "state_read_decode": (shapes(1)["linear.state_read"], True, 778),
             "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5034),
-            "tiles": ((67, 18, 1057), False, 57921),
+            "tiles": ((67, 18, 1057), False, 58036),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {

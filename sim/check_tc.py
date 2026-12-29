@@ -15,25 +15,34 @@ from check_gemm import (
     share,
 )
 from memory import tick
-from tc_memory import CHANNELS, CORES, DC_BYTES, NAPS, Memories
+from tc_memory import (
+    BURST_BEATS,
+    CHANNELS,
+    CORES,
+    DC_BYTES,
+    NAP_LATENCY,
+    NAPS,
+    Memories,
+)
 
 QUEUE = 0x80000
 
 
-def count_reads(m, n, k, addr_a):
-    """DDR4 lines and GDDR6 beats that the cores read for one job.
+def count_reads(m, n, k, addr_a, addr_b):
+    """DDR4 lines and GDDR6 bursts that the cores read for one job.
 
-    The cores share their reads of A. Core 0 takes part in all of them.
+    The cores share their reads of A. Core 0 takes part in all of them. A burst ends at a
+    512-byte line.
     """
     blocks = -(-k // 32)
     segments = range(0, blocks, SEGMENT_BLOCKS)
     shares = [share(m, n, core, CORES) for core in range(CORES)]
 
-    def lines(row):
-        first = addr_a // 32 + row * blocks
+    def lines(address, vector, beats):
+        first = address // 32 + vector * blocks
         return sum(
-            (first + min(block + SEGMENT_BLOCKS, blocks) - 1) // 2
-            - (first + block) // 2
+            (first + min(block + SEGMENT_BLOCKS, blocks) - 1) // beats
+            - (first + block) // beats
             + 1
             for block in segments
         )
@@ -42,13 +51,19 @@ def count_reads(m, n, k, addr_a):
         return -(-len(vectors) // size)
 
     passes = tiles(shares[0][1], TILE_COLUMNS)
-    columns = sum(len(c) * tiles(r, TILE_ROWS) for r, c in shares)
+    rounds = tiles(range(m), TILE_ROWS)
+    # Places of all columns in their channels
+    slots = [
+        column - shares[core & ~1][1].start
+        for core, (_, columns) in enumerate(shares)
+        for column in columns
+    ]
     return {
         "queue": 1,
-        "a": passes * sum(map(lines, range(m))),
+        "a": passes * sum(lines(addr_a, row, 2) for row in range(m)),
         "sa": passes * m * len(segments),
-        "sb": columns * len(segments),
-        "b": columns * blocks,
+        "sb": rounds * n * len(segments),
+        "b": rounds * sum(lines(addr_b, slot, BURST_BEATS) for slot in slots),
     }
 
 
@@ -94,7 +109,7 @@ def lay_out(sizes, gen):
                 m, n, k, m == 1, addr_a, addr_b, addr_sa, addr_sb, addr_c
             )
         )
-        for name, count in count_reads(m, n, k, addr_a).items():
+        for name, count in count_reads(m, n, k, addr_a, addr_b).items():
             reads[name] += count
         results.append((m, n, addr_c, expected((a, sa), (b, sb), k)))
         addr_b = addr_sb + most * (len(sb) // n)
@@ -115,11 +130,11 @@ def check_c(written, results, cores):
     return words
 
 
-async def run(d, sizes, seed, failed=(), shared_path=False):
+async def run(d, sizes, seed, failed=(), shared_path=False, latency=NAP_LATENCY):
     """Queue a job of each size, check C and return the cycles.
 
     Weights reach the `failed` cores as errors. With `shared_path`, the two readers of a
-    core return their beats on one path.
+    core return their beats on one path. `latency` is that of each reader.
     """
     ddr, gddr, results, reads = lay_out(sizes, torch.Generator().manual_seed(seed))
     d.queue_base.value = QUEUE
@@ -128,14 +143,14 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
     assert d.ready.value
     await tick(d)
     d.start.value = 0
-    memories = Memories(d, random.Random(seed), ddr, gddr, shared_path)
+    memories = Memories(d, random.Random(seed), ddr, gddr, shared_path, latency)
     cycles = await memories.serve(failed)
     words = check_c(memories.written, results, set(range(CORES)) - set(failed))
     if failed:
         return
     assert len(memories.written) == 3 * words
     assert all(memories.touched)
-    assert memories.parallel and memories.early and memories.overlaps
+    assert memories.early and memories.overlaps
     counts = memories.counts
     assert counts == reads, f"made reads {counts}, expected {reads}"
     cocotb.log.info("%s: %d cycles, reads %s", sizes, cycles, counts)
@@ -203,7 +218,7 @@ async def tc_array(d):
         await tick(d)
     # Each core gets three columns, and then four.
     # Memory always stalls at random here, so the limits leave about 10%.
-    for size, limit in (((3, 3 * CORES, 97), 1350), ((1, 4 * CORES, 128), 510)):
+    for size, limit in (((3, 3 * CORES, 97), 970), ((1, 4 * CORES, 128), 510)):
         check_cycles(await run(d, [size], 815), limit, stalls=False)
 
 
@@ -228,6 +243,13 @@ async def shared_return_path(d):
     """Either reader of a core may have to wait for the other one's beat."""
     await reset(d)
     await run(d, UNEVEN, 818, shared_path=True)
+
+
+@cocotb.test()
+async def slow_first_reader(d):
+    """The beats of the second reader wait in its buffer for the first one's."""
+    await reset(d)
+    await run(d, [(1, TILE_COLUMNS * CORES, 1024)], 819, latency=(400, 40))
 
 
 @cocotb.test()

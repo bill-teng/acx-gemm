@@ -109,7 +109,7 @@ struct Bank {
     full: bool,
     last_column: u4,
     last_block: u5,
-    odd: u1,  // Starts in the second half of a 64-byte line
+    offset: u4,  // Of its first beat in a 512-byte line
     first_segment: bool, last_segment: bool,
     row: u6,
     last_row: bool,  // Of the tile
@@ -134,7 +134,7 @@ struct Stream {
 struct Read {
     valid: bool,
     addr: u64,
-    two_beats: bool,
+    more_beats: u4,  // After the first one
     id: u3,
     sharers: u6,
 }
@@ -169,7 +169,7 @@ pub struct State {
     word: Place, has_word: bool, split: bool, aw_done: bool, w_done: bool,
     c_tile: u64, c_row: u64, c_word: u64,
     responses: u6,
-    pad: uN[1472],
+    pad: uN[1457],
 }
 
 // Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
@@ -177,7 +177,7 @@ fn fetch<TC: bool>(queue_base: u64, count: u32, slot: Slot) -> State {
     let dc_ok = !TC || ((queue_base >> u32:40) == u64:0);
     if (count != u32:0) && ((queue_base as u6) == u6:0) && dc_ok {
         let read = Read {
-            valid: true, addr: queue_base, two_beats: true, id: u3:0, sharers: slot.engines as u6
+            valid: true, addr: queue_base, more_beats: u4:1, id: u3:0, sharers: slot.engines as u6
         };
         State { phase: LOAD, read, reads: u10:1, queue_base, count, ..zero!<State>() }
     } else {
@@ -226,7 +226,10 @@ fn axis(base: u64, scale_base: u64, blocks: u32, first: u32, left: u32) -> Axis 
     }
 }
 
-fn is_odd(addr: u64) -> u1 { (addr >> u32:5) as u1 }
+// A burst ends at a line of this many beats. So a line of A comes from DDR4 in one go, and a burst of
+// weights is as long as a NAP allows and never crosses 4 KB, which AXI forbids.
+fn line_beats<WEIGHTS: bool>() -> u32 { if WEIGHTS { u32:16 } else { u32:2 } }
+fn line_offset(addr: u64) -> u4 { (addr >> u32:5) as u4 }
 fn has_next(v: Vector, step: Vector) -> bool { v.left > step.left }
 fn next_bank(bank: u1, settings: Settings) -> u1 { bank ^ (settings.banks == u32:2) as u1 }
 fn next_vector(v: Vector, step: Vector) -> Vector {
@@ -311,18 +314,21 @@ fn next_tile<WEIGHTS: bool>(s: Stream, job: Job, settings: Settings) -> Stream {
     Stream { active: more || more_others, tile, vector: tile, others_left, block: u32:0, ..s }
 }
 
-// Makes the next read of a stream. A read covers one 64-byte line at most.
+// Makes the next read of a stream. A read stays within one line and one vector.
 fn next_read<WEIGHTS: bool>(
     s: Stream, job: Job, slot: Slot, settings: Settings,
 ) -> (Stream, Read) {
     let axis = if WEIGHTS { job.columns } else { job.rows };
     let segment = s.block & !u32:31;
-    let first_odd = is_odd(s.vector.addr);
-    let two_beats = s.has_scales && !(first_odd ^ (s.block as u1)) && (s.block as u5) != u5:31 &&
-                    s.block + u32:1 < job.blocks;
-    let next_block = s.block + if two_beats { u32:2 } else { u32:1 };
     let last_segment = job.blocks - segment <= u32:32;
-    let ends_vector = s.has_scales && ((next_block as u5) == u5:0 || next_block == job.blocks);
+    let last_block = if last_segment { (job.blocks - u32:1) as u5 } else { u5:31 };
+    // Both count the beats after the first one, to the end of the line and of the segment.
+    let line_end = line_beats<WEIGHTS>() as u4 - u4:1;
+    let in_line = !(line_offset(s.vector.addr) + s.block as u4) & line_end;
+    let in_segment = last_block - s.block as u5;
+    let ends_vector = s.has_scales && in_segment <= in_line as u5;
+    let more_beats = if ends_vector { in_segment as u4 } else { in_line };
+    let next_block = s.block + more_beats as u32 + u32:1;
     let more = has_next(s.vector, axis.step);
     let vectors = if WEIGHTS { TILE_COLUMNS } else { settings.tile_rows };
     let last_vector = !more || s.index as u32 + u32:1 == vectors;
@@ -339,14 +345,14 @@ fn next_read<WEIGHTS: bool>(
         } else {
             s.vector.scale_addr + (segment as u64)
         },
-        two_beats, id: s.bank ++ (!s.has_scales) as u1 ++ WEIGHTS as u1,
+        more_beats: if s.has_scales { more_beats } else { u4:0 },
+        id: s.bank ++ (!s.has_scales) as u1 ++ WEIGHTS as u1,
         sharers: if WEIGHTS { u6:0 } else { sharers as u6 },
     };
     let bank = Bank {
         requested: ends_bank,
         last_column: if WEIGHTS { s.index as u4 } else { u4:0 },
-        last_block: if last_segment { (job.blocks - u32:1) as u5 } else { u5:31 },
-        odd: if WEIGHTS { is_odd(s.tile.addr) } else { first_odd },
+        last_block, offset: line_offset(if WEIGHTS { s.tile.addr } else { s.vector.addr }),
         first_segment: segment == u32:0, last_segment,
         row: s.index, last_row: last_vector, last_tile: !more,
         ..s.banks[s.bank]
@@ -389,11 +395,12 @@ fn request(s: State, arready: bool, slot: Slot, settings: Settings) -> State {
 }
 
 // Moves past the beat on the bus. Room was set aside for it, so the engine never stalls a read.
-fn receive(s: Stream, step: Vector, id: u3, last: bool) -> (Stream, bool) {
+fn receive<WEIGHTS: bool>(s: Stream, step: Vector, id: u3, last: bool) -> (Stream, bool) {
     let index = (id >> u32:2) as u1;
     let bank = s.banks[index];
     let is_scales = ((id >> u32:1) as u1) as bool;
-    let odd = bank.odd ^ ((bank.fill_column as u1) & is_odd(step.addr)) ^ (bank.fill_block as u1);
+    let offset = bank.offset + bank.fill_column * line_offset(step.addr) + bank.fill_block as u4;
+    let line_end = line_beats<WEIGHTS>() as u4 - u4:1;
     let ends_vector = bank.fill_block == bank.last_block;
     let filled = if is_scales {
         Bank { scales: bank.scales + u5:1, ..bank }
@@ -405,7 +412,7 @@ fn receive(s: Stream, step: Vector, id: u3, last: bool) -> (Stream, bool) {
             ..bank
         }
     };
-    let expect_last = is_scales || odd as bool || ends_vector;
+    let expect_last = is_scales || (offset & line_end) == line_end || ends_vector;
     (Stream { banks: update(s.banks, index, filled), ..s }, last == expect_last)
 }
 
@@ -549,7 +556,7 @@ fn step<TC: bool>(
         },
     };
     let bus_out = MasterOut {
-        arvalid: s.read.valid, araddr: s.read.addr, arlen: s.read.two_beats as u8,
+        arvalid: s.read.valid, araddr: s.read.addr, arlen: s.read.more_beats as u8,
         arid: s.read.id, rready: true,
         awvalid: can_write(s) && !s.aw_done, awaddr,
         wvalid: can_write(s) && !s.w_done, wdata, wstrb,
@@ -584,8 +591,8 @@ fn step<TC: bool>(
         word_place: moved.word,
     };
     let moved = State { reads: moved.reads - ((bus.rvalid && bus.rlast) as u10), ..moved };
-    let (weights, weights_ok) = receive(moved.weights, s.job.columns.step, bus.rid, bus.rlast);
-    let (acts, acts_ok) = receive(moved.acts, s.job.rows.step, bus.rid, bus.rlast);
+    let (weights, weights_ok) = receive<true>(moved.weights, s.job.columns.step, bus.rid, bus.rlast);
+    let (acts, acts_ok) = receive<false>(moved.acts, s.job.rows.step, bus.rid, bus.rlast);
     let read_failed = bus.rvalid && bus.rresp != u2:0;
 
     let idle = !s.read.valid && s.reads == u10:0 && s.in_flight == u5:0 && !s.has_word &&
