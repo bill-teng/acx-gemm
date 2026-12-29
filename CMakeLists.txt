@@ -62,11 +62,12 @@ add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
 add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
   "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
 
-set(MAC_STAGES 4 CACHE STRING "Clocked XLS stages of the MAC logic between the MLP72 macros")
+set(MAC_STAGES 2 CACHE STRING "Clocked XLS stages of the MAC logic between the MLP72 macros")
 set(VENDOR_MAC "" CACHE FILEPATH "Optional self-contained clocked vendor MAC Verilog")
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
-compile_mac("${clocked}" PIPELINE_STAGES ${MAC_STAGES})
+# The macros register both ends of this logic.
+compile_mac("${clocked}" PIPELINE_STAGES ${MAC_STAGES} NO_END_REGISTERS)
 configure_gemm("${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"

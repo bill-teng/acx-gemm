@@ -21,7 +21,7 @@ foreach(tool ir_converter_main opt_main codegen_main dslx_interpreter_main)
 endforeach()
 
 function(xls_compile)
-  cmake_parse_arguments(PARSE_ARGV 0 XLS "" "SOURCE;OUTPUT;TOP;MODULE;PIPELINE_STAGES" "")
+  cmake_parse_arguments(PARSE_ARGV 0 XLS "NO_END_REGISTERS" "SOURCE;OUTPUT;TOP;MODULE;PIPELINE_STAGES" "")
   if(NOT XLS_SOURCE OR NOT XLS_OUTPUT)
     message(FATAL_ERROR "xls_compile requires SOURCE and OUTPUT")
   endif()
@@ -56,6 +56,9 @@ function(xls_compile)
       --output_valid_signal=out_valid
       --reset=rst
       --reset_data_path=false)
+    if(XLS_NO_END_REGISTERS)
+      list(APPEND codegen_args --flop_inputs=false --flop_outputs=false)
+    endif()
   else()
     set(codegen_args --generator=combinational)
   endif()
