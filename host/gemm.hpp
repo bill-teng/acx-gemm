@@ -9,7 +9,7 @@ namespace acx {
 // at a 64-byte-aligned DDR4 offset. b_base is a GDDR6 address, the others are DDR4 offsets.
 struct alignas(64) gemm_descriptor {
   uint32_t kernel = 1;  // Tells kernels apart. Zeroed memory is never a valid descriptor.
-  uint32_t decode = 0;  // 1 reuses A across columns, 0 reuses B across rows.
+  uint32_t decode = 0;  // 0 or 1. The engine runs both the same way.
   uint32_t m = 0, n = 0, k = 0;
   uint32_t reserved = 0;
   uint64_t a_base = 0, b_base = 0, sa_base = 0, sb_base = 0, c_base = 0;

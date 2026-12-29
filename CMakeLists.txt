@@ -12,7 +12,20 @@ set_property(CACHE NUM_TC PROPERTY STRINGS 1 8 16 32)
 if(NOT NUM_TC MATCHES "^(1|8|16|32)$")
   message(FATAL_ERROR "NUM_TC must be 1, 8, 16, or 32")
 endif()
-file(WRITE "${CMAKE_BINARY_DIR}/num_tc.txt" "${NUM_TC}\n")
+set(TILE_ROWS 64 CACHE STRING "Rows of A that use the weights in an engine's buffer before it replaces them (1..64)")
+if(NOT TILE_ROWS MATCHES "^([1-9]|[1-5][0-9]|6[0-4])$")
+  message(FATAL_ERROR "TILE_ROWS must be 1..64")
+endif()
+set(BUFFER_BANKS 2 CACHE STRING "Banks of each buffer. With 2, one fills while the other is in use")
+set_property(CACHE BUFFER_BANKS PROPERTY STRINGS 1 2)
+if(NOT BUFFER_BANKS MATCHES "^[12]$")
+  message(FATAL_ERROR "BUFFER_BANKS must be 1 or 2")
+endif()
+set(MAC_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
+# The simulations read these to know what traffic and speed to expect.
+file(CONFIGURE OUTPUT settings.json CONTENT [[
+{"num_tc": @NUM_TC@, "tile_rows": @TILE_ROWS@, "buffer_banks": @BUFFER_BANKS@, "mac_stages": @MAC_STAGES@}
+]] @ONLY)
 set(SIM "verilator" CACHE STRING "cocotb simulator for every simulation target")
 include(cmake/CPM.cmake)
 include(cmake/XLS.cmake)
@@ -48,8 +61,10 @@ add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
   TARGET_DEPENDS gemm)
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
   -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
-  "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
+foreach(module engine fabric ddr4_arbiter)
+  add_test(NAME ${module} COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
+    "${CMAKE_SOURCE_DIR}/dslx/core/${module}.x")
+endforeach()
 
 set(AXI_PORTS 4 CACHE STRING "Independent GEMM engines with AXI4 masters")
 if(NOT AXI_PORTS MATCHES "^([1-9]|1[0-6])$")
@@ -59,7 +74,6 @@ set(export_dir "${CMAKE_BINARY_DIR}/handoff")
 configure_file(rtl/array.v.in "${export_dir}/array.sv" @ONLY)
 file(GLOB export_scripts "${CMAKE_SOURCE_DIR}/fpga/vp815/*")
 set(export_stamp "${export_dir}/.stamp")
-set(MAC_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
 set(VENDOR_MAC "" CACHE FILEPATH "Optional self-contained clocked vendor MAC Verilog")
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
 if(VERILATOR)
@@ -78,7 +92,7 @@ add_custom_command(
   VERBATIM)
 add_custom_target(handoff ALL DEPENDS "${export_stamp}")
 
-xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
+xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv")
 xls_compile(SOURCE dslx/math/mac.x OUTPUT "${clocked}/mac.sv" PIPELINE_STAGES ${MAC_STAGES})
 configure_gemm("${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
@@ -89,6 +103,13 @@ add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
   SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal
   TARGET_DEPENDS pipeline)
+set(uneven "${CMAKE_BINARY_DIR}/uneven_mac")
+xls_compile(SOURCE dslx/math/mac.x OUTPUT "${uneven}/fixed_mac.sv" MODULE fixed_mac TOP mac
+  PIPELINE_STAGES ${MAC_STAGES})
+add_custom_target(fixed_mac DEPENDS "${uneven}/fixed_mac.sv")
+add_sim(NAME uneven_mac TOP gemm MODULE check_gemm RTL_DIR "${uneven}"
+  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${uneven}/fixed_mac.sv" sim/uneven_mac.sv
+  VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline fixed_mac)
 if(VENDOR_MAC)
   set(vendor_dir "${CMAKE_BINARY_DIR}/vendor")
   get_filename_component(vendor_mac "${VENDOR_MAC}" NAME)
@@ -118,11 +139,13 @@ set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
-configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
+configure_gemm("${tc_dir}/gemm.sv" CLOCKED)
 configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
+# Verilator sees loops between the routers because each has one wide output for unrelated signals.
+set(tc_flags -Wno-UNOPTFLAT)
 if(VERILATOR)
-  set(TC_LINT COMMAND "${VERILATOR}" --lint-only --top-module gemm_array
+  set(TC_LINT COMMAND "${VERILATOR}" --lint-only ${tc_flags} --top-module gemm_array
     ${tc_rtl} "${tc_dir}/mac.sv")
 endif()
 add_custom_command(
@@ -140,5 +163,5 @@ add_custom_target(tc${NUM_TC} ALL DEPENDS "${tc_dir}/.stamp")
 add_dependencies(tc${NUM_TC} pipeline)
 add_sim(NAME tc${NUM_TC} TOP gemm_array MODULE check_tc RTL_DIR "${tc_dir}" TEST test_tc
   SOURCES ${tc_rtl} "${clocked}/mac.sv"
-  VERILATOR_ARGS --no-public-flat-rw --public-depth 1
+  VERILATOR_ARGS ${tc_flags} --no-public-flat-rw --public-depth 1
   TARGET_DEPENDS tc${NUM_TC})

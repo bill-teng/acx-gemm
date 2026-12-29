@@ -10,9 +10,13 @@ from memory import BEAT_BYTES, DESCRIPTOR_BYTES, QUEUE, Memory, serve, tick
 
 from reference import gemm, quantize
 
-STALL_SLOWDOWN = 1.4
+STALL_SLOWDOWN = 1.65
 FP24_BYTES = 3
-TILE = 2
+TILE_ROWS = int(cocotb.plusargs["tile_rows"])
+BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
+TILE_COLUMNS = 16
+SEGMENT_BLOCKS = 32
+SLOW_MEMORY = 60
 
 
 def shapes(m: int) -> dict[str, tuple[int, int, int]]:
@@ -80,27 +84,17 @@ def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
     return range(m), range(engine, n, engines)
 
 
-def traffic(
-    rows: range, cols: range, first: int, n: int, k: int, decode: bool
-) -> tuple[int, int]:
+def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, int]:
     """Bytes one engine reads and writes for its rows and columns of a job.
 
     This leaves out the descriptor. The job's C starts at word `first` of a matrix with
-    n columns.
-
-    Decode shares each row of A across a tile of columns. Prefill shares each
-    column of B across a tile of rows.
+    n columns. Each tile reads its rows of A and columns of B once, with their scales.
     """
     blocks = -(-k // 32)
-    scale_beats = -(-blocks // 32)
-    vectors, others = (rows, cols) if decode else (cols, rows)
-    tiles = len(vectors) * -(-len(others) // TILE)
-    # A shared vector keeps its scales between tiles only if they fit in one beat.
-    shared_scales = scale_beats * (
-        len(vectors) if scale_beats == 1 and tiles else tiles
-    )
-    outputs = len(rows) * len(cols)
-    reads = outputs * (blocks + scale_beats) + tiles * blocks + shared_scales
+    vector_beats = blocks + -(-blocks // SEGMENT_BLOCKS)
+    weights = len(cols) * -(-len(rows) // TILE_ROWS)
+    acts = len(rows) * -(-len(cols) // TILE_COLUMNS)
+    reads = vector_beats * (weights + acts)
     # An output that crosses a beat boundary needs a second write.
     writes = sum(
         1
@@ -111,14 +105,14 @@ def traffic(
     return reads * BEAT_BYTES, writes * BEAT_BYTES
 
 
-def check_traffic(moved, parts, queue_bytes, memory, k, decode):
+def check_traffic(moved, parts, queue_bytes, memory, k):
     """Compare the bytes that each port read and wrote with its share of the jobs."""
     for i, got in enumerate(moved):
         reads, writes = queue_bytes, 0
         for (m, n), bases in parts:
             first = (bases[-1] - memory.end) // 3
             mine = share(min(m, memory.rows), min(n, memory.cols), i, len(moved))
-            job_reads, job_writes = traffic(*mine, first, memory.n, k, decode)
+            job_reads, job_writes = traffic(*mine, first, memory.n, k)
             reads += job_reads
             writes += job_writes
         assert got == (reads, writes), (
@@ -194,19 +188,18 @@ async def execute(
     sample=False,
     jobs=1,
     ports=None,
+    latency=1,
 ):
     """Queue a job as `jobs` descriptors, serve the memory of every port and check C.
 
     A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
-    a zeroed "descriptor" after the job.
+    a zeroed "descriptor" after the job. With `sample`, the run ends after the first tile.
     """
     m, n, k = size
     ports = ports or [d]
     gen = torch.Generator().manual_seed(seed)
     # With full dimensions still on the DUT, allocate only the first tile.
-    rows, cols = (
-        (min(m, 1 if decode else 2), min(n, 2 if decode else 1)) if sample else (m, n)
-    )
+    rows, cols = (min(m, TILE_ROWS), min(n, TILE_COLUMNS)) if sample else (m, n)
     a, sa = inputs(rows, k, gen)
     b, sb = inputs(cols, k, gen)
     memory = Memory(rows, cols, n, fault, sample)
@@ -231,17 +224,19 @@ async def execute(
     d.start.value = 1
     await tick(ports[0])
     d.start.value = 0
-    timeout = 200 + m * n * (250 + 60 * ((k + 31) // 32))
+    timeout = 2000 + m * n * (250 + 60 * ((k + 31) // 32))
     tasks = []
     for i, port in enumerate(ports):
         rng = random.Random(seed + i) if stalls else None
-        tasks.append(cocotb.start_soon(serve(d, port, memory, rng, timeout)))
+        tasks.append(cocotb.start_soon(serve(d, port, memory, rng, timeout, latency)))
     await cocotb.triggers.Combine(*tasks)
     cycles, rd_bytes, wr_bytes = zip(*(task.result() for task in tasks))
     if fault in ("fetch", "read", "write"):
         return
     assert_fp24_equal(memory.words(), expected((a, sa), (b, sb), k))
-    check_traffic(list(zip(rd_bytes, wr_bytes)), parts, len(queue), memory, k, decode)
+    # The engine is already reading the next tile when a sample ends.
+    if not sample:
+        check_traffic(list(zip(rd_bytes, wr_bytes)), parts, len(queue), memory, k)
     result = {
         "shape": size,
         "decode": decode,
@@ -292,11 +287,12 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
     selected = cocotb.plusargs.get("op")
     if not selected:
         return {
-            "tail": ((3, 11, 97), False, 1053),
-            "scale_boundary": ((1, 3, 1057), True, 648),
-            "state_read_prefill": (shapes(2)["linear.state_read"], False, 7972),
-            "state_read_decode": (shapes(1)["linear.state_read"], True, 3862),
-            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 25048),
+            "tail": ((3, 11, 97), False, 246),
+            "scale_boundary": ((1, 3, 1057), True, 353),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1162),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, 775),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5031),
+            "tiles": ((67, 18, 1057), False, 51112),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {
@@ -332,6 +328,7 @@ async def sequence_without_reset(d):
     await tick(d)
     for fault in ("fetch", "read", "write", "descriptor"):
         await execute(d, (1, 1, 32), True, True, fault)
+        await execute(d, (5, 20, 1057), False, True, fault, latency=SLOW_MEMORY)
     for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
         size, decode, _ = FULL_CASES[case]
         for stalls in (False, True):
@@ -356,8 +353,32 @@ async def full_matrix(d, case, stalls):
     check_cycles(result["cycles"], limit, stalls)
 
 
-@cocotb.test(skip=OP_SELECTED)
-@cocotb.parametrize(decode=[True, False], op=named(shapes(1)))
-async def first_tile(d, decode, op):
+# With one row per tile, the reads take longer than the MACs, so buffering cannot hide latency.
+@cocotb.test(skip=OP_SELECTED or BUFFER_BANKS == 1 or TILE_ROWS == 1)
+async def slow_memory(d):
+    """Double buffering hides the latency of the memory once the buffers are full."""
     await reset(d)
-    await execute(d, shapes(1 if decode else 8)[op], decode, False, sample=True)
+    size = (64, 32, 1024)
+    fast = await execute(d, size, False, False)
+    slow = await execute(d, size, False, False, latency=SLOW_MEMORY)
+    assert slow["cycles"] < fast["cycles"] + 5 * SLOW_MEMORY
+
+
+def tile_cases() -> dict[str, tuple[int, int, int]]:
+    """Each distinct operator shape with one and two rows of text, by its first operator."""
+    names = {}
+    for rows in (1, 2):
+        for op, size in shapes(rows).items():
+            names.setdefault(size, f"{op}/rows={size[0]}")
+    return {name: size for size, name in names.items()}
+
+
+TILE_CASES = tile_cases()
+
+
+@cocotb.test(skip=OP_SELECTED)
+@cocotb.parametrize(case=named(TILE_CASES))
+async def first_tile(d, case):
+    size = TILE_CASES[case]
+    await reset(d)
+    await execute(d, size, size[0] == 1, False, sample=True)

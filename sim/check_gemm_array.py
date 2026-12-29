@@ -7,7 +7,7 @@ from memory import Port
 
 # Cycles without stalls until the slowest of four ports finishes, by decode mode.
 PORTS = 4
-CYCLE_LIMITS = {False: 4496, True: 974}
+CYCLE_LIMITS = {False: 775, True: 266}
 
 
 async def start(d) -> list[Port]:

@@ -1,248 +1,162 @@
 // Two TCs share a DDR4 endpoint. Each TC has two dedicated GDDR6 readers.
 import axi;
+import ddr4_arbiter;
 
 type MasterIn = axi::MasterIn;
 type MasterOut = axi::MasterOut;
+type Sharing = axi::Sharing;
+type Request = ddr4_arbiter::Request;
+type Grant = ddr4_arbiter::Grant;
+type Reply = ddr4_arbiter::Reply;
+type WriteReply = ddr4_arbiter::WriteReply;
 
-struct WeightState {
-    active: bool,
+struct Sent {
     pair: bool,
-    ar0_done: bool,
-    ar1_done: bool,
-    got0: bool,
+    id: u3,
 }
 
-// Total State width = 140 bits to match tc_array.v.in.
+// The weight reads of one TC. A pair of beats comes from both readers at once.
+struct Weights {
+    ar0_done: bool, ar1_done: bool,
+    sent: Sent[64], oldest: u6, reads: u7,
+    second_beat: bool,
+}
+
+// A line from DDR4 for one TC or both.
+struct Line {
+    reply: Reply,
+    tcs: bool[2],
+}
+
+// Exact width = 1592 bits to match tc_array.v.in.
 pub struct State {
-    w0: WeightState,
-    w1: WeightState,
-    ddr_owner: bool,
-    ddr_busy: u2,
-    ddr_aw_done: bool,
-    ddr_w_done: bool,
-    pad: uN[125],
+    weights: Weights[2],
+    // With two banks, one line goes to its TCs while the next one arrives.
+    lines: Line[2], oldest: u1, held: u2, second_half: bool,
+    last_read: u1, last_write: u1,
 }
 
-const DDR_IDLE = u2:0;
-const DDR_READ = u2:1;
-const DDR_WRITE = u2:2;
+fn is_weights(id: u3) -> bool { (id as u2) == u2:1 }
 
-fn split_weight(
-    ws: WeightState, q: MasterOut, w: bool, g0: MasterIn, g1: MasterIn,
-) -> (WeightState, MasterIn, MasterOut, MasterOut) {
-    let req = w && q.arvalid && !ws.active;
-    let is_pair = q.arlen != u8:0;
-
-    let ar0_vld = req && !ws.ar0_done;
-    let ar1_vld = req && is_pair && !ws.ar1_done;
-    let ar0_ok = ws.ar0_done || (ar0_vld && g0.arready);
-    let ar1_ok = !is_pair || ws.ar1_done || (ar1_vld && g1.arready);
-    let ar_done = req && ar0_ok && ar1_ok;
-
-    let r0_phase = ws.active && !ws.got0;
-    let r1_phase = ws.active && ws.got0;
-
-    let r_vld = if r0_phase { g0.rvalid } else if r1_phase { g1.rvalid } else { false };
-    let r_data = if r0_phase { g0.rdata } else { g1.rdata };
-    let r_resp = if r0_phase {
-        if g0.rlast { g0.rresp } else { u2:2 }
-    } else {
-        if g1.rlast { g1.rresp } else { u2:2 }
-    };
-    let r_last = if r0_phase { !ws.pair } else { true };
-    let r_fire = r_vld && q.rready;
-
-    let nws = if !ws.active {
-        if ar_done {
-            WeightState { active: true, pair: is_pair, ar0_done: false, ar1_done: false, got0: false }
-        } else if req {
-            WeightState { ar0_done: ar0_ok, ar1_done: is_pair && ar1_ok, ..ws }
-        } else {
-            ws
-        }
-    } else if r0_phase && r_fire {
-        if ws.pair { WeightState { got0: true, ..ws } } else { zero!<WeightState>() }
-    } else if r1_phase && r_fire {
-        zero!<WeightState>()
-    } else {
-        ws
-    };
-
-    let p = MasterIn {
-        arready: ar_done,
-        rvalid: r_vld,
-        rdata: r_data,
-        rresp: r_resp,
-        rlast: r_last,
-        ..zero!<MasterIn>()
-    };
-    let o0 = MasterOut {
-        arvalid: ar0_vld,
-        araddr: if ar0_vld { q.araddr } else { u64:0 },
-        arlen: u8:0,
-        rready: r0_phase && q.rready,
-        ..zero!<MasterOut>()
-    };
-    let o1 = MasterOut {
-        arvalid: ar1_vld,
-        araddr: if ar1_vld { q.araddr + u64:32 } else { u64:0 },
-        arlen: u8:0,
-        rready: r1_phase && q.rready,
-        ..zero!<MasterOut>()
-    };
-    (nws, p, o0, o1)
+fn has_response(s: Weights, g0: MasterIn, g1: MasterIn) -> bool {
+    s.reads != u7:0 && if s.second_beat { g1.rvalid } else { g0.rvalid }
 }
 
-fn ddr_req(q: MasterOut, w: bool) -> (bool, bool) {
-    let rd = !w && q.arvalid;
-    let wr = q.awvalid || q.wvalid;
-    (rd, wr)
+// Splits the weight reads of a TC between its two readers, and merges their responses in order.
+fn read_weights(
+    s: Weights, q: MasterOut, takes: bool, g0: MasterIn, g1: MasterIn,
+) -> (Weights, MasterIn, MasterOut, MasterOut) {
+    let pair = q.arlen != u8:0;
+    let wants = q.arvalid && is_weights(q.arid) && s.reads != u7:64;
+    let ar0 = wants && !s.ar0_done;
+    let ar1 = wants && pair && !s.ar1_done;
+    let ar0_done = s.ar0_done || g0.arready;
+    let ar1_done = !pair || s.ar1_done || g1.arready;
+    let sent = wants && ar0_done && ar1_done;
+
+    let current = s.sent[s.oldest];
+    let ends_read = s.second_beat || !current.pair;
+    let done = takes && ends_read;
+    let next = Weights {
+        ar0_done: wants && !sent && ar0_done,
+        ar1_done: wants && !sent && pair && ar1_done,
+        sent: if sent {
+            update(s.sent, s.oldest + (s.reads as u6), Sent { pair, id: q.arid })
+        } else { s.sent },
+        oldest: s.oldest + (done as u6),
+        reads: s.reads + (sent as u7) - (done as u7),
+        second_beat: if takes { !ends_read } else { s.second_beat },
+    };
+    let from = if s.second_beat { g1 } else { g0 };
+    let reply = MasterIn {
+        arready: sent, rvalid: takes, rdata: from.rdata,
+        rresp: if from.rlast { from.rresp } else { u2:2 },
+        rlast: ends_read, rid: current.id, ..zero!<MasterIn>()
+    };
+    let to0 = MasterOut {
+        arvalid: ar0, araddr: q.araddr, rready: takes && !s.second_beat, ..zero!<MasterOut>()
+    };
+    let to1 = MasterOut {
+        arvalid: ar1, araddr: q.araddr + u64:32, rready: takes && s.second_beat,
+        ..zero!<MasterOut>()
+    };
+    (next, reply, to0, to1)
+}
+
+// Lets the TC that did not go last go first.
+fn choose(wants: bool[2], last: u1) -> u1 { if wants[!last] { !last } else { last } }
+
+// Merges what DDR4 and the weight readers send to one TC.
+fn answer(
+    tc: u1, weights: MasterIn, has_beat: bool, beat: MasterIn, request: Request, grant: Grant,
+    write_reply: WriteReply,
+) -> MasterIn {
+    let written = grant.wready && request.w_tc == tc;
+    MasterIn {
+        arready: weights.arready || grant.arready[tc],
+        awready: written, wready: written,
+        bvalid: grant.bvalid && write_reply.tc == tc, bresp: write_reply.resp,
+        ..if has_beat { beat } else { weights }
+    }
 }
 
 pub fn fabric(
-    s: State,
-    q0: MasterOut, q1: MasterOut,
-    w0: bool, w1: bool,
-    d: MasterIn,
+    s: State, banks: u2, q0: MasterOut, q1: MasterOut, share0: Sharing, share1: Sharing, grant: Grant, reply: Reply, write_reply: WriteReply,
     g0: MasterIn, g1: MasterIn, g2: MasterIn, g3: MasterIn,
-) -> (State, MasterIn, MasterIn, MasterOut, MasterOut, MasterOut, MasterOut, MasterOut) {
-    let (nw0, wp0, o0, o1) = split_weight(s.w0, q0, w0, g0, g1);
-    let (nw1, wp1, o2, o3) = split_weight(s.w1, q1, w1, g2, g3);
-
-    let (rd0, wr0) = ddr_req(q0, w0);
-    let (rd1, wr1) = ddr_req(q1, w1);
-    let any0 = rd0 || wr0;
-    let any1 = rd1 || wr1;
-
-    let sel = if s.ddr_busy != DDR_IDLE {
-        s.ddr_owner
-    } else if !s.ddr_owner {
-        if any0 { false } else { any1 }
-    } else {
-        if any1 { true } else { !any0 }
+) -> (State, MasterIn, MasterIn, Request, MasterOut, MasterOut, MasterOut, MasterOut) {
+    let q = [q0, q1];
+    let shares = [share0, share1];
+    let reads = [q0.arvalid && !is_weights(q0.arid), q1.arvalid && !is_weights(q1.arid)];
+    let waits = [reads[0] && share0.sharers != u6:0, reads[1] && share1.sharers != u6:0];
+    let alone = [reads[0] && !waits[0], reads[1] && !waits[1]];
+    let writes = [q0.awvalid && q0.wvalid, q1.awvalid && q1.wvalid];
+    // A shared read may have to wait for other TCs, so it goes last. TC 0 leads if both share one.
+    let ar_tc = if alone[0] || alone[1] { choose(alone, s.last_read) } else { !waits[0] as u1 };
+    let w_tc = choose(writes, s.last_write);
+    let rready = s.held != banks;
+    let request = Request {
+        arvalid: reads[ar_tc], araddr: q[ar_tc].araddr as u40,
+        whole_line: q[ar_tc].arlen != u8:0, arid: q[ar_tc].arid, ar_tc,
+        sharers: shares[ar_tc].sharers, waits, absent: [share0.absent, share1.absent],
+        rready,
+        wvalid: writes[w_tc], awaddr: q[w_tc].awaddr as u40, wdata: q[w_tc].wdata,
+        wstrb: q[w_tc].wstrb, w_tc,
     };
 
-    let q = if sel { q1 } else { q0 };
-    let w = if sel { w1 } else { w0 };
-    let (rd, wr) = if sel { (rd1, wr1) } else { (rd0, wr0) };
-    let active = (s.ddr_busy != DDR_IDLE) || rd || wr;
+    // The TCs take every beat at once. A beat from DDR4 goes ahead of the weights.
+    let Line { reply: line, tcs } = s.lines[s.oldest];
+    let has_line = s.held != u2:0;
+    let ends_line = !line.whole_line || s.second_half;
+    let high = if line.whole_line { s.second_half } else { line.high };
+    let beat = MasterIn {
+        rvalid: true,
+        rdata: if high { (line.data >> u32:256) as uN[256] } else { line.data as uN[256] },
+        rresp: line.resp, rlast: ends_line, rid: line.id, ..zero!<MasterIn>()
+    };
+    let to_tc0 = has_line && tcs[0];
+    let to_tc1 = has_line && tcs[1];
+    let takes0 = !to_tc0 && has_response(s.weights[u1:0], g0, g1);
+    let takes1 = !to_tc1 && has_response(s.weights[u1:1], g2, g3);
+    let (weights0, p0, o0, o1) = read_weights(s.weights[u1:0], q0, takes0, g0, g1);
+    let (weights1, p1, o2, o3) = read_weights(s.weights[u1:1], q1, takes1, g2, g3);
 
-    let d_out = if !active {
-        zero!<MasterOut>()
-    } else if s.ddr_busy == DDR_READ {
-        MasterOut { rready: q.rready, ..zero!<MasterOut>() }
-    } else if s.ddr_busy == DDR_WRITE {
-        MasterOut {
-            awvalid: !s.ddr_aw_done && q.awvalid,
-            awaddr: q.awaddr,
-            wvalid: !s.ddr_w_done && q.wvalid,
-            wdata: q.wdata,
-            wstrb: q.wstrb,
-            bready: q.bready,
-            ..zero!<MasterOut>()
-        }
-    } else if rd {
-        MasterOut {
-            arvalid: !w && q.arvalid,
-            araddr: q.araddr,
-            arlen: q.arlen,
-            rready: q.rready,
-            ..zero!<MasterOut>()
-        }
-    } else {
-        MasterOut {
-            awvalid: q.awvalid,
-            awaddr: q.awaddr,
-            wvalid: q.wvalid,
-            wdata: q.wdata,
-            wstrb: q.wstrb,
-            bready: q.bready,
-            ..zero!<MasterOut>()
-        }
+    let arrives = grant.rvalid[0] || grant.rvalid[1];
+    let leaves = has_line && ends_line;
+    let next = State {
+        weights: [weights0, weights1],
+        lines: if arrives {
+            update(s.lines, s.oldest + (s.held as u1), Line { reply, tcs: grant.rvalid })
+        } else { s.lines },
+        oldest: s.oldest ^ (leaves && banks == u2:2) as u1,
+        held: s.held + (arrives as u2) - (leaves as u2),
+        second_half: has_line && !ends_line,
+        last_read: if grant.arready[ar_tc] { ar_tc } else { s.last_read },
+        last_write: if grant.wready { w_tc } else { s.last_write },
     };
-
-    let (nbusy, nowner, naw, nw) = match s.ddr_busy {
-        DDR_IDLE => {
-            if rd && d.arready {
-                (DDR_READ, sel, false, false)
-            } else if !rd && wr {
-                let aw_ok = q.awvalid && d.awready;
-                let w_ok = q.wvalid && d.wready;
-                if aw_ok || w_ok {
-                    (DDR_WRITE, sel, aw_ok, w_ok)
-                } else {
-                    (DDR_IDLE, s.ddr_owner, false, false)
-                }
-            } else {
-                (DDR_IDLE, s.ddr_owner, false, false)
-            }
-        },
-        DDR_READ => {
-            if d.rvalid && q.rready && d.rlast {
-                (DDR_IDLE, !sel, false, false)
-            } else {
-                (DDR_READ, sel, false, false)
-            }
-        },
-        _ => {
-            let aw_ok = s.ddr_aw_done || (q.awvalid && d.awready);
-            let w_ok = s.ddr_w_done || (q.wvalid && d.wready);
-            if d.bvalid && q.bready {
-                (DDR_IDLE, !sel, false, false)
-            } else {
-                (DDR_WRITE, sel, aw_ok, w_ok)
-            }
-        },
-    };
-
-    let dp0 = if active && !sel {
-        MasterIn {
-            arready: d_out.arvalid && d.arready,
-            rvalid: s.ddr_busy == DDR_READ && d.rvalid,
-            rdata: d.rdata, rresp: d.rresp, rlast: d.rlast,
-            awready: d_out.awvalid && d.awready,
-            wready: d_out.wvalid && d.wready,
-            bvalid: s.ddr_busy == DDR_WRITE && d.bvalid,
-            bresp: d.bresp,
-        }
-    } else {
-        zero!<MasterIn>()
-    };
-    let dp1 = if active && sel {
-        MasterIn {
-            arready: d_out.arvalid && d.arready,
-            rvalid: s.ddr_busy == DDR_READ && d.rvalid,
-            rdata: d.rdata, rresp: d.rresp, rlast: d.rlast,
-            awready: d_out.awvalid && d.awready,
-            wready: d_out.wvalid && d.wready,
-            bvalid: s.ddr_busy == DDR_WRITE && d.bvalid,
-            bresp: d.bresp,
-        }
-    } else {
-        zero!<MasterIn>()
-    };
-
-    let p0 = MasterIn {
-        arready: if w0 { wp0.arready } else { dp0.arready },
-        rvalid: if s.w0.active { wp0.rvalid } else { dp0.rvalid },
-        rdata: if s.w0.active { wp0.rdata } else { dp0.rdata },
-        rresp: if s.w0.active { wp0.rresp } else { dp0.rresp },
-        rlast: if s.w0.active { wp0.rlast } else { dp0.rlast },
-        awready: dp0.awready, wready: dp0.wready, bvalid: dp0.bvalid, bresp: dp0.bresp,
-    };
-    let p1 = MasterIn {
-        arready: if w1 { wp1.arready } else { dp1.arready },
-        rvalid: if s.w1.active { wp1.rvalid } else { dp1.rvalid },
-        rdata: if s.w1.active { wp1.rdata } else { dp1.rdata },
-        rresp: if s.w1.active { wp1.rresp } else { dp1.rresp },
-        rlast: if s.w1.active { wp1.rlast } else { dp1.rlast },
-        awready: dp1.awready, wready: dp1.wready, bvalid: dp1.bvalid, bresp: dp1.bresp,
-    };
-
-    let ns = State {
-        w0: nw0, w1: nw1,
-        ddr_owner: nowner, ddr_busy: nbusy, ddr_aw_done: naw, ddr_w_done: nw,
-        pad: uN[125]:0,
-    };
-    (ns, p0, p1, d_out, o0, o1, o2, o3)
+    let p0 = answer(u1:0, p0, to_tc0, beat, request, grant, write_reply);
+    let p1 = answer(u1:1, p1, to_tc1, beat, request, grant, write_reply);
+    (next, p0, p1, request, o0, o1, o2, o3)
 }
+
+#[test]
+fn test_state_matches_the_register() { assert_eq(bit_count<State>(), u32:1592); }
