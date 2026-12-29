@@ -1,7 +1,6 @@
 """Check routing, arbitration and FP24 results across the GDDR6 NAPs and one DDR4 direct interface."""
 
 import random
-from collections import deque
 
 import acx
 import cocotb
@@ -16,26 +15,12 @@ from check_gemm import (
     share,
     written_beats,
 )
-from cocotb.triggers import Timer
 from memory import tick
+from tc_memory import CORES, DC_BYTES, NAPS, Memories
 
-CORES = int(cocotb.plusargs["num_tc"])
 MERGE_WRITES = int(cocotb.plusargs["merge_writes"])
-NAPS = 2 * CORES
 PAIRS = (CORES + 1) // 2
-DATA_BITS = NAPS * 256
-DC_SIZE = 6
-DC_BYTES = 1 << DC_SIZE
-READ_STALL = 0.2
-WRITE_STALL = 0.35
-RESPONSE_STALL = 0.15
-DDR_LATENCY = 30
-# The second reader of a core is faster, so its beats arrive before the first reader's.
-NAP_LATENCY = (45, 40)
-
-
-def field(word, i, width=1):
-    return (word >> (i * width)) & ((1 << width) - 1)
+QUEUE = 0x80000
 
 
 def count_reads(m, n, k, addr_a):
@@ -70,18 +55,16 @@ def count_reads(m, n, k, addr_a):
     }
 
 
-async def run(d, sizes, seed, failed=(), shared_path=False):
-    """Queue a job of each size, and check C. Weights reach the `failed` cores as errors.
+def lay_out(sizes, gen):
+    """Place a job of each size in memory.
 
-    With `shared_path`, the two readers of a core return their beats on one path.
-    Returns the cycles, and how many DDR4 writes the arbiter saved by merging.
+    Returns the buffers of DDR4 and of GDDR6 (see Memories), the M, N, address and values of
+    each C, and how many reads the cores make.
     """
-    gen = torch.Generator().manual_seed(seed)
-    rng = random.Random(seed)
-    ddr, gddr, jobs = [], [], []
+    ddr, gddr, results = [], [], []
     descriptors = b""
     reads = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
-    addr_queue, end, addr_b = 0x80000, 0x100000, 0x100000000
+    end, addr_b = 0x100000, 0x100000000
     for m, n, k in sizes:
         a, sa = inputs(m, k, gen)
         b, sb = inputs(n, k, gen)
@@ -105,166 +88,64 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
         )
         for name, count in count_reads(m, n, k, addr_a).items():
             reads[name] += count
-        jobs.append((m, n, addr_c, expected((a, sa), (b, sb), k)))
+        results.append((m, n, addr_c, expected((a, sa), (b, sb), k)))
         addr_b += len(b)
-    ddr.append(("queue", addr_queue, descriptors))
-    d.queue_base.value = addr_queue
+    ddr.append(("queue", QUEUE, descriptors))
+    return ddr, gddr, results, reads
+
+
+def check_c(written, results, cores):
+    """Compare what these cores wrote with the reference.
+
+    Returns the number of values, and the writes that the engines send for them.
+    """
+    words = beats = 0
+    for m, n, addr_c, want in results:
+        for core in cores:
+            rows, cols = share(m, n, core, CORES)
+            words += len(rows) * len(cols)
+            beats += written_beats(rows, cols, 0, n)
+            for j in (row * n + col for row in rows for col in cols):
+                got = bytes(written[addr_c + 3 * j + h] for h in range(3))
+                assert int.from_bytes(got, "little") == want[j], (m, n, core, j)
+    return words, beats
+
+
+async def run(d, sizes, seed, failed=(), shared_path=False):
+    """Queue a job of each size, and check C.
+
+    Weights reach the `failed` cores as errors. With `shared_path`, the two readers of a
+    core return their beats on one path.
+    Returns the cycles, and how many DDR4 writes the arbiter saved by merging.
+    """
+    ddr, gddr, results, reads = lay_out(sizes, torch.Generator().manual_seed(seed))
+    d.queue_base.value = QUEUE
     d.count.value = len(sizes)
     d.start.value = 1
     assert d.ready.value
     await tick(d)
     d.start.value = 0
-    # Reads in flight on every NAP, and then on DDR4. Each finishes in order.
-    pending = [deque() for _ in range(NAPS + 1)]
-    sent = set()
-    # Numbers the weight reads of each core, to tell which of two beats belongs to the older read.
-    asked = [0] * CORES
-    aws, wds, responses = deque(), deque(), deque()
-    touched = [0] * NAPS
-    counts = dict.fromkeys(reads, 0)
-    early = parallel = overlaps = 0
-    memory = {}
-    ddr_writes = 0
-    d.rresp.value = sum(2 << (2 * i) for i in range(NAPS) if i // 2 in failed)
-    for cycle in range(50000):
-        ar = rng.getrandbits(NAPS)
-        d.arready.value = ar
-        d.dc_arready.value = rar = rng.random() > READ_STALL
-        d.dc_awready.value = wa = rng.random() > WRITE_STALL
-        d.dc_wready.value = ww = rng.random() > WRITE_STALL
-        responding = bool(responses) and responses[0] <= cycle
-        d.dc_bvalid.value = responding
-        data = valid = 0
-        if shared_path:
-            # A beat holds its path until it is accepted.
-            for core in range(CORES):
-                readers = (2 * core, 2 * core + 1)
-                due = [i for i in readers if pending[i] and pending[i][0][1] <= cycle]
-                if due and not sent.intersection(readers):
-                    sent.add(rng.choice(due))
-        for i, queue in enumerate(pending):
-            if not queue:
-                continue
-            word, due = queue[0][:2]
-            if i not in sent and (
-                (shared_path and i < NAPS)
-                or cycle < due
-                or rng.random() < RESPONSE_STALL
-            ):
-                continue
-            sent.add(i)
-            valid |= 1 << i
-            data |= word << (i * 256)
-        d.rdata.value = data & ((1 << DATA_BITS) - 1)
-        d.rvalid.value = valid & ((1 << NAPS) - 1)
-        d.rlast.value = (1 << NAPS) - 1
-        d.dc_rdata.value = data >> DATA_BITS
-        d.dc_rvalid.value = valid >> NAPS
-        d.dc_rlast.value = 1
-        await Timer(1, unit="ns")
-
-        def get(name):
-            return int(getattr(d, name).value)
-
-        assert get("rready") == (1 << NAPS) - 1
-        if get("done"):
-            assert get("error") == bool(failed)
-            assert not any((*pending, aws, wds, responses))
-            await tick(d)
-            break
-        requests = get("arvalid") & ar
-        accepts = (get("rready") | (get("dc_rready") << NAPS)) & valid
-        assert not (get("awvalid") | get("wvalid"))
-        # In order, so a beat that reader 0 sends now is gone before reader 1 checks what it owes.
-        for i in sorted(sent):
-            if field(accepts, i):
-                beat = pending[i].popleft()
-                sent.remove(i)
-                if i < NAPS and i % 2 and pending[i - 1]:
-                    early += pending[i - 1][0][2] <= beat[2]
-        if requests:
-            aa = get("araddr")
-            assert get("arlen") == 0
-            for i in range(NAPS):
-                if not field(requests, i):
-                    continue
-                address = field(aa, i, 64)
-                assert address % 32 == 0
-                ((base, b, m, n),) = (
-                    job for job in gddr if 0 <= address - job[0] < len(job[1])
-                )
-                offset = address - base
-                assert offset // (len(b) // n) in share(m, n, i // 2, CORES)[1]
-                touched[i] += 1
-                counts["b"] += 1
-                if i % 2 == 0 and field(requests, i + 1):
-                    parallel += 1
-                word = int.from_bytes(b[offset : offset + 32], "little")
-                pending[i].append((word, cycle + NAP_LATENCY[i % 2], asked[i // 2]))
-        for core in range(CORES):
-            offered = field(get("arvalid"), 2 * core, 2)
-            if offered and not offered & ~field(ar, 2 * core, 2):
-                asked[core] += 1
-        if rar and get("dc_arvalid"):
-            pos = get("dc_araddr")
-            assert (
-                pos % DC_BYTES == 0
-                and get("dc_arsize") == DC_SIZE
-                and get("dc_arlen") == 0
-            )
-            line = bytearray([0xCD]) * DC_BYTES
-            hits = 0
-            for name, base, buf in ddr:
-                lo, hi = max(pos, base), min(pos + DC_BYTES, base + len(buf))
-                if hi > lo:
-                    line[lo - pos : hi - pos] = buf[lo - base : hi - base]
-                    counts[name] += 1
-                    hits += 1
-            assert hits == 1, hex(pos)
-            pending[NAPS].append((int.from_bytes(line, "little"), cycle + DDR_LATENCY))
-            overlaps += len(pending[NAPS]) > 1
-        if responding and get("dc_bready"):
-            responses.popleft()
-        if wa and get("dc_awvalid"):
-            aws.append(get("dc_awaddr"))
-            assert aws[-1] % DC_BYTES == 0 and get("dc_awsize") == DC_SIZE
-        if ww and get("dc_wvalid"):
-            wds.append((get("dc_wdata"), get("dc_wstrb")))
-        if aws and wds:
-            aw, (word, enable) = aws.popleft(), wds.popleft()
-            for off in range(DC_BYTES):
-                if field(enable, off):
-                    assert aw + off not in memory
-                    memory[aw + off] = field(word, off, 8)
-            responses.append(cycle + DDR_LATENCY)
-            ddr_writes += 1
-        await tick(d)
-    else:
-        raise AssertionError("the array never finished")
-    words = beats = 0
-    for m, n, addr_c, want in jobs:
-        for core in set(range(CORES)) - set(failed):
-            rows, cols = share(m, n, core, CORES)
-            words += len(rows) * len(cols)
-            beats += written_beats(rows, cols, 0, n)
-            for j in (row * n + col for row in rows for col in cols):
-                got = bytes(memory[addr_c + 3 * j + h] for h in range(3))
-                assert int.from_bytes(got, "little") == want[j], (m, n, core, j)
+    memories = Memories(d, random.Random(seed), ddr, gddr, shared_path)
+    cycles = await memories.serve(failed)
+    cores = set(range(CORES)) - set(failed)
+    words, beats = check_c(memories.written, results, cores)
     if failed:
         return
-    assert len(memory) == 3 * words
-    assert all(touched) and parallel and early and overlaps
+    assert len(memories.written) == 3 * words
+    assert all(memories.touched)
+    assert memories.parallel and memories.early and memories.overlaps
+    counts = memories.counts
     assert counts == reads, f"made reads {counts}, expected {reads}"
     # The engines send `beats` writes. The arbiter can merge those of different pairs of cores, and
     # how many it merges depends on the job and on timing.
+    writes = memories.ddr_writes
     if MERGE_WRITES:
-        assert len({address // DC_BYTES for address in memory}) <= ddr_writes <= beats
+        lines = {address // DC_BYTES for address in memories.written}
+        assert len(lines) <= writes <= beats
     else:
-        assert ddr_writes == beats
-    cocotb.log.info(
-        "%s: %d cycles, %d writes, reads %s", sizes, cycle + 1, ddr_writes, counts
-    )
-    return cycle + 1, beats - ddr_writes
+        assert writes == beats
+    cocotb.log.info("%s: %d cycles, %d writes, reads %s", sizes, cycles, writes, counts)
+    return cycles, beats - writes
 
 
 async def reset(d):

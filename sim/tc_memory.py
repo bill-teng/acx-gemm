@@ -1,0 +1,199 @@
+"""Simulated memories of the tensor cores: GDDR6 behind the NAPs, and DDR4."""
+
+from collections import deque
+
+import cocotb
+from check_gemm import share
+from cocotb.triggers import Timer
+from memory import tick
+
+CORES = int(cocotb.plusargs["num_tc"])
+NAPS = 2 * CORES
+DATA_BITS = NAPS * 256
+DC_SIZE = 6
+DC_BYTES = 1 << DC_SIZE
+READ_STALL = 0.2
+WRITE_STALL = 0.35
+RESPONSE_STALL = 0.15
+DDR_LATENCY = 30
+# The second reader of a core is faster, so its beats arrive before the first reader's.
+NAP_LATENCY = (45, 40)
+
+
+def field(word, i, width=1):
+    return (word >> (i * width)) & ((1 << width) - 1)
+
+
+class Memories:
+    """GDDR6 holds the B of each job, and DDR4 holds the queue, A, the scales and C.
+
+    `ddr` lists the name, address and bytes of each buffer in DDR4, and `gddr` the address,
+    bytes, M and N of each B. With `shared_path`, the two readers of a core return their
+    beats on one path.
+    """
+
+    def __init__(self, d, rng, ddr, gddr, shared_path):
+        self.d, self.rng = d, rng
+        self.ddr, self.gddr = ddr, gddr
+        self.shared_path = shared_path
+        # Reads in flight on every NAP, and then on DDR4. Each finishes in order.
+        self.pending = [deque() for _ in range(NAPS + 1)]
+        self.sent = set()
+        # Numbers the weight reads of each core, to tell which of two beats belongs to the older read.
+        self.asked = [0] * CORES
+        self.aws, self.wds, self.responses = deque(), deque(), deque()
+        self.written = {}
+        self.ddr_writes = 0
+        self.touched = [0] * NAPS
+        self.counts = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
+        # How often the two readers of a core ask together, the second is answered first,
+        # and DDR4 has several reads in flight
+        self.parallel = self.early = self.overlaps = 0
+
+    def get(self, name):
+        return int(getattr(self.d, name).value)
+
+    def drive(self, cycle):
+        """Offer the beats that are due. All channels stall at random."""
+        d, rng = self.d, self.rng
+        d.arready.value = rng.getrandbits(NAPS)
+        d.dc_arready.value = rng.random() > READ_STALL
+        d.dc_awready.value = rng.random() > WRITE_STALL
+        d.dc_wready.value = rng.random() > WRITE_STALL
+        d.dc_bvalid.value = bool(self.responses) and self.responses[0] <= cycle
+        if self.shared_path:
+            self.pick_readers(cycle)
+        data = valid = 0
+        for i, queue in enumerate(self.pending):
+            if not queue:
+                continue
+            word, due = queue[0][:2]
+            if i not in self.sent and (
+                (self.shared_path and i < NAPS)
+                or cycle < due
+                or rng.random() < RESPONSE_STALL
+            ):
+                continue
+            self.sent.add(i)
+            valid |= 1 << i
+            data |= word << (i * 256)
+        d.rdata.value = data & ((1 << DATA_BITS) - 1)
+        d.rvalid.value = valid & ((1 << NAPS) - 1)
+        d.rlast.value = (1 << NAPS) - 1
+        d.dc_rdata.value = data >> DATA_BITS
+        d.dc_rvalid.value = valid >> NAPS
+        d.dc_rlast.value = 1
+
+    def pick_readers(self, cycle):
+        """Give the path of each core to one reader. A beat holds it until it is accepted."""
+        for core in range(CORES):
+            readers = (2 * core, 2 * core + 1)
+            due = [
+                i for i in readers if self.pending[i] and self.pending[i][0][1] <= cycle
+            ]
+            if due and not self.sent.intersection(readers):
+                self.sent.add(self.rng.choice(due))
+
+    def finish_reads(self):
+        """Drop the beats that the array accepts."""
+        accepts = self.get("rready") | (self.get("dc_rready") << NAPS)
+        # In order, so a beat that reader 0 sends now is gone before reader 1 checks what it owes.
+        for i in sorted(self.sent):
+            if field(accepts, i):
+                beat = self.pending[i].popleft()
+                self.sent.remove(i)
+                if i < NAPS and i % 2 and self.pending[i - 1]:
+                    self.early += self.pending[i - 1][0][2] <= beat[2]
+
+    def read_gddr(self, cycle):
+        """Accept the reads of B. Nothing may be written to GDDR6."""
+        assert not (self.get("awvalid") | self.get("wvalid"))
+        valid, ready = self.get("arvalid"), self.get("arready")
+        requests = valid & ready
+        if requests:
+            assert self.get("arlen") == 0
+        addresses = self.get("araddr")
+        for i in range(NAPS):
+            if not field(requests, i):
+                continue
+            address = field(addresses, i, 64)
+            assert address % 32 == 0
+            ((base, b, m, n),) = (
+                job for job in self.gddr if 0 <= address - job[0] < len(job[1])
+            )
+            offset = address - base
+            assert offset // (len(b) // n) in share(m, n, i // 2, CORES)[1]
+            self.touched[i] += 1
+            self.counts["b"] += 1
+            self.parallel += i % 2 == 0 and field(requests, i + 1)
+            word = int.from_bytes(b[offset : offset + 32], "little")
+            due = cycle + NAP_LATENCY[i % 2]
+            self.pending[i].append((word, due, self.asked[i // 2]))
+        for core in range(CORES):
+            offered = field(valid, 2 * core, 2)
+            if offered and not offered & ~field(ready, 2 * core, 2):
+                self.asked[core] += 1
+
+    def read_ddr(self, cycle):
+        """Accept a read of one DDR4 line, which must hold data of exactly one buffer."""
+        if not (self.get("dc_arvalid") and self.get("dc_arready")):
+            return
+        pos = self.get("dc_araddr")
+        assert (
+            pos % DC_BYTES == 0
+            and self.get("dc_arsize") == DC_SIZE
+            and self.get("dc_arlen") == 0
+        )
+        line = bytearray([0xCD]) * DC_BYTES
+        hits = 0
+        for name, base, buf in self.ddr:
+            lo, hi = max(pos, base), min(pos + DC_BYTES, base + len(buf))
+            if hi > lo:
+                line[lo - pos : hi - pos] = buf[lo - base : hi - base]
+                self.counts[name] += 1
+                hits += 1
+        assert hits == 1, hex(pos)
+        reads = self.pending[NAPS]
+        reads.append((int.from_bytes(line, "little"), cycle + DDR_LATENCY))
+        self.overlaps += len(reads) > 1
+
+    def write_ddr(self, cycle):
+        """Accept writes to DDR4. Each byte is written once."""
+        if self.get("dc_bvalid") and self.get("dc_bready"):
+            self.responses.popleft()
+        if self.get("dc_awvalid") and self.get("dc_awready"):
+            address = self.get("dc_awaddr")
+            assert address % DC_BYTES == 0 and self.get("dc_awsize") == DC_SIZE
+            self.aws.append(address)
+        if self.get("dc_wvalid") and self.get("dc_wready"):
+            self.wds.append((self.get("dc_wdata"), self.get("dc_wstrb")))
+        if self.aws and self.wds:
+            address, (word, enable) = self.aws.popleft(), self.wds.popleft()
+            for off in range(DC_BYTES):
+                if field(enable, off):
+                    assert address + off not in self.written
+                    self.written[address + off] = field(word, off, 8)
+            self.responses.append(cycle + DDR_LATENCY)
+            self.ddr_writes += 1
+
+    async def serve(self, failed):
+        """Answer the array until it is done, and return the cycles.
+
+        Weights reach the `failed` cores as errors.
+        """
+        self.d.rresp.value = sum(2 << (2 * i) for i in range(NAPS) if i // 2 in failed)
+        for cycle in range(50000):
+            self.drive(cycle)
+            await Timer(1, unit="ns")
+            assert self.get("rready") == (1 << NAPS) - 1
+            if self.get("done"):
+                assert self.get("error") == bool(failed)
+                assert not any((*self.pending, self.aws, self.wds, self.responses))
+                await tick(self.d)
+                return cycle + 1
+            self.finish_reads()
+            self.read_gddr(cycle)
+            self.read_ddr(cycle)
+            self.write_ddr(cycle)
+            await tick(self.d)
+        raise AssertionError("the array never finished")
