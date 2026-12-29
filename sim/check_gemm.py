@@ -81,7 +81,10 @@ def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
     """Rows and columns of C that one engine of an array computes."""
     if m >= engines or m >= n:
         return range(engine, m, engines), range(n)
-    return range(m), range(engine, n, engines)
+    # Neighbouring columns. The first n % engines engines have one more.
+    least, more = divmod(n, engines)
+    first = engine * least + min(engine, more)
+    return range(m), range(first, first + least + (engine < more))
 
 
 def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, int]:
