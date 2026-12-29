@@ -21,9 +21,9 @@ The model assumes a GDDR6 peak of 512 GB/s and memories that never stall. Real m
 
 ## Four changes come first
 
-Eight MACs on top of today's data paths would mostly wait. Each of these limits holds them back on its own.
+Eight MACs on top of the original data paths would mostly wait. Each of these limits holds them back on its own. The first is already fixed.
 
-1. **B's scales move from DDR4 to GDDR6.** The cores read one scale byte for every 32 weight bytes. At full GDDR6 speed that is about 53 bytes per `clk`, and DDR4 moves 64 for everything. A core also reads its scales one 32-byte beat at a time, which wastes half of each line. With the scales in DDR4, 8 rows keep the MACs 41% busy instead of 76%.
+1. **B's scales are in GDDR6 (done).** They were in DDR4. The cores read one scale byte for every 32 weight bytes. At full GDDR6 speed that is about 53 bytes per `clk`, and DDR4 moves 64 for everything. A core also reads its scales one 32-byte beat at a time, which would waste half of each line. With the scales in DDR4, 8 rows would keep the MACs 41% busy instead of 76%.
 2. **C is written in 64-byte lines.** Today every 3-byte value takes a DDR4 write of its own. That alone holds 8 rows to 39%. #16 packs values into 32-byte beats and can merge beats in the arbiter, so it is the place to start. A core must also own neighbouring columns, so that its values share a line.
 3. **Jobs split by columns unless they are narrow.** Today a job with 32 rows or more is split by rows. Each core then reads all of B, and DDR4 must send different rows to each core. With 32 rows, the MACs would be 10% busy instead of 96%. When the cores compute the same rows, DDR4 sends each line of A once. The split by rows stays for M > N and N ≤ 32. There each core has too few columns to fill its lanes, and A is read only once either way.
 4. **Weights get both readers and a read channel of their own.** The pair router passes on one 32-byte beat per `clk`, half of what two NAPs carry. The engine also has one address channel for DDR4 and GDDR6. With 8 rows it would need 680 `clk` to issue the reads of a segment that GDDR6 can deliver in 634.
@@ -101,7 +101,8 @@ That is 1,216 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, s
 
 ## Evidence
 
-- **Model against RTL.** Without memory stalls, the model of today's engine is within 2.2% of six single-engine runs, and within 6.4% of three 32-core runs split by columns. It is 13.7% too fast on a small job split by rows. Run `python docs/eight_mac_core_model.py` to repeat it.
+- **Model against RTL.** Without memory stalls, the model of today's engine is within 2.2% of six single-engine runs, and within 6.4% of three 32-core runs split by columns. It is 13.7% too fast on a small job split by rows. Run `python docs/eight_mac_core_model.py` to repeat it. These runs are from before B's scales moved.
+- **Moving B's scales.** The move saved 2% to 22% of the cycles of the four 32-core runs. The model puts the new times within 4.2% for the three runs split by columns, and 15% too fast for the other.
 - **Prototype.** Eight lanes with the real MAC and the macro stand-ins matched the Python reference bit for bit, at 16 blocks per `clk`. Reusing a sum after 7 `clk` gave no wrong sums. After 6 `clk` all were wrong. The prototype had no engine or memory, and it is not in the repository. The model uses 8 `clk`, to leave room for one more register.
 - **Not checked.** Nothing here has been through Synplify or ACE, so 600 MHz, the routing of activations to 8 lanes and the block RAM counts are open.
 
@@ -114,12 +115,11 @@ That is 1,216 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, s
 
 ## Order of work
 
-Each part can be tested before the next one starts. The first three also make sense with one MAC.
+B's scales have moved. Each part that is left can be tested before the next one starts, and the first two also make sense with one MAC.
 
 1. Give each core neighbouring rows or columns, and change the rule that chooses between them.
 2. Pack C into 64-byte lines, starting from #16.
-3. Move B's scales to GDDR6. This changes the memory layout that the host must provide.
-4. Add the lanes and steps, with the weight path as it is.
-5. Give weights a read channel of their own, and deliver from both readers at once.
+3. Add the lanes and steps, with the weight path as it is.
+4. Give weights a read channel of their own, and deliver from both readers at once.
 
-Parts 1 to 3 all change `engine.x` and the simulated memories, so one owner should do them in turn. The block RAM and timing questions need only a lane, so a synthesis run of 8 lanes can start as soon as ACE is available, next to parts 1 to 3.
+Parts 1 and 2 both change `engine.x` and the simulated memories, so one owner should do them in turn. The block RAM and timing questions need only a lane, so a synthesis run of 8 lanes can start as soon as ACE is available, next to parts 1 and 2.

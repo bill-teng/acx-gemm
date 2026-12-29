@@ -25,10 +25,10 @@ def field(word, i, width=1):
 
 
 class Memories:
-    """GDDR6 holds the B of each job, and DDR4 holds the queue, A, the scales and C.
+    """GDDR6 holds B and its scales, and DDR4 holds the queue, A, its scales and C.
 
-    `ddr` lists the name, address and bytes of each buffer in DDR4, and `gddr` the address,
-    bytes, M and N of each B. With `shared_path`, the two readers of a core return their
+    `ddr` lists the name, address and bytes of each buffer in DDR4. `gddr` does so for GDDR6,
+    with the M and N of the job. With `shared_path`, the two readers of a core return their
     beats on one path.
     """
 
@@ -105,7 +105,7 @@ class Memories:
                     self.early += self.pending[i - 1][0][2] <= beat[2]
 
     def read_gddr(self, cycle):
-        """Accept the reads of B. Nothing may be written to GDDR6."""
+        """Accept the reads of B and its scales. Nothing may be written to GDDR6."""
         assert not (self.get("awvalid") | self.get("wvalid"))
         valid, ready = self.get("arvalid"), self.get("arready")
         requests = valid & ready
@@ -117,15 +117,15 @@ class Memories:
                 continue
             address = field(addresses, i, 64)
             assert address % 32 == 0
-            ((base, b, m, n),) = (
-                job for job in self.gddr if 0 <= address - job[0] < len(job[1])
+            ((name, base, buf, m, n),) = (
+                b for b in self.gddr if 0 <= address - b[1] < len(b[2])
             )
             offset = address - base
-            assert offset // (len(b) // n) in share(m, n, i // 2, CORES)[1]
+            assert offset // (len(buf) // n) in share(m, n, i // 2, CORES)[1]
             self.touched[i] += 1
-            self.counts["b"] += 1
+            self.counts[name] += 1
             self.parallel += i % 2 == 0 and field(requests, i + 1)
-            word = int.from_bytes(b[offset : offset + 32], "little")
+            word = int.from_bytes(buf[offset : offset + 32], "little")
             due = cycle + NAP_LATENCY[i % 2]
             self.pending[i].append((word, due, self.asked[i // 2]))
         for core in range(CORES):

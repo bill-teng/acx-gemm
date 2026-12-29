@@ -61,7 +61,8 @@ def lay_out(sizes, gen):
     ddr, gddr, results = [], [], []
     descriptors = b""
     reads = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
-    end, addr_b = 0x100000, 0x100000000
+    # B and its scales are beyond the addresses of DDR4.
+    end, addr_b = 0x100000, 1 << 40
     for m, n, k in sizes:
         a, sa = inputs(m, k, gen)
         b, sb = inputs(n, k, gen)
@@ -70,14 +71,14 @@ def lay_out(sizes, gen):
         for name, size in (
             ("a", len(a)),
             ("sa", len(sa)),
-            ("sb", len(sb)),
             ("c", 3 * m * n),
         ):
             addresses.append(end + (32 if name == "a" else 0))
             end = -(-(addresses[-1] + size) // DC_BYTES) * DC_BYTES
-        addr_a, addr_sa, addr_sb, addr_c = addresses
-        ddr += [("a", addr_a, a), ("sa", addr_sa, sa), ("sb", addr_sb, sb)]
-        gddr.append((addr_b, b, m, n))
+        addr_a, addr_sa, addr_c = addresses
+        addr_sb = addr_b + len(b)
+        ddr += [("a", addr_a, a), ("sa", addr_sa, sa)]
+        gddr += [("b", addr_b, b, m, n), ("sb", addr_sb, sb, m, n)]
         descriptors += bytes(
             acx.gemm_descriptor(
                 m, n, k, m == 1, addr_a, addr_b, addr_sa, addr_sb, addr_c
@@ -86,7 +87,7 @@ def lay_out(sizes, gen):
         for name, count in count_reads(m, n, k, addr_a).items():
             reads[name] += count
         results.append((m, n, addr_c, expected((a, sa), (b, sb), k)))
-        addr_b += len(b)
+        addr_b = addr_sb + len(sb)
     ddr.append(("queue", QUEUE, descriptors))
     return ddr, gddr, results, reads
 
@@ -192,7 +193,7 @@ async def tc_array(d):
         await tick(d)
     # Each core gets three rows, or four columns when there is a single row.
     # Memory always stalls at random here, so the limits leave about 10%.
-    for size, limit in (((3 * CORES, 3, 97), 1400), ((1, 4 * CORES, 128), 610)):
+    for size, limit in (((3 * CORES, 3, 97), 1350), ((1, 4 * CORES, 128), 510)):
         check_cycles(await run(d, [size], 815), limit, stalls=False)
 
 

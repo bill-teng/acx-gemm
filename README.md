@@ -61,7 +61,7 @@ A descriptor programs a kernel at runtime. The host writes descriptors to a queu
 | 0x18 | u64 `a_base` | DDR4 offset of A |
 | 0x20 | u64 `b_base` | GDDR6 address of B |
 | 0x28 | u64 `sa_base` | DDR4 offset of the A scales |
-| 0x30 | u64 `sb_base` | DDR4 offset of the B scales |
+| 0x30 | u64 `sb_base` | GDDR6 address of the B scales |
 | 0x38 | u64 `c_base` | DDR4 offset of C |
 
 [Command and memory layout](#command-and-memory-layout) describes the operands. Queue one descriptor for each whole job. The hardware divides the job across however many engines the array was built with.
@@ -95,22 +95,22 @@ Each core has one MAC. [A design for 8 MACs per core](docs/eight-mac-core.md) is
 
 | Traffic | Path | Assignment |
 |---|---|---|
-| B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
+| B weight bytes and E8M0 scales | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
 | Descriptors | DDR4 Direct Connect | One 64-byte line per job, at queue_base |
 | A activation bytes | DDR4 Direct Connect | Shared 512-bit AXI4 port |
-| A and B E8M0 scales | DDR4 Direct Connect | Separate arrays at sa_base and sb_base |
+| A E8M0 scales | DDR4 Direct Connect | Separate array at sa_base |
 | C packed FP24 | DDR4 Direct Connect | Assumed output location, with byte strobes |
 | Remaining 16 horizontal NAPs | Unallocated | No connections in this design |
 
-GDDR6 holds only the B weight bytes. Everything else is in DDR4.
+GDDR6 holds B and its scales, in separate arrays at b_base and sb_base. Everything else is in DDR4.
 
 [UG096, pp. 36–37](https://www.achronix.com/sites/default/files/docs/Speedster7t_DDR_User_Guide_UG096_1.pdf#page=36) describes the direct DDR4 port. [UG089, p. 15](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf#page=15) describes the horizontal NAPs. The [VP815 brief, p. 3](https://www.achronix.com/sites/default/files/docs/VectorPath_815_Accelerator_Card_Bittware_PB998_0.pdf#page=3) lists onboard DDR4 and GDDR6.
 
-[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC keeps up to 64 weight reads in flight. In front of the router, each reader has a buffer of 64 beats, so it never refuses data and never waits for the other reader. Each pair of TCs shares one internal client of [the DDR4 arbiter](dslx/core/ddr4_arbiter.x), with two buffers of one 64-byte line each, so one line can arrive while the other goes to the TCs. The arbiter rotates among 16 internal clients and keeps up to 64 reads and 64 writes in flight. Every DDR4 read covers one 64-byte line at most.
+[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat, such as the scales of a column, uses the first reader. Each TC keeps up to 64 weight reads in flight. In front of the router, each reader has a buffer of 64 beats, so it never refuses data and never waits for the other reader. Each pair of TCs shares one internal client of [the DDR4 arbiter](dslx/core/ddr4_arbiter.x), with two buffers of one 64-byte line each, so one line can arrive while the other goes to the TCs. The arbiter rotates among 16 internal clients and keeps up to 64 reads and 64 writes in flight. Every DDR4 read covers one 64-byte line at most.
 
 The arbiter broadcasts the reads that several TCs share. It waits until every TC that needs a line has asked for it, reads it once, and sends it to all of them. All TCs share the descriptors. When a job is split by columns, as in single-row decode, they also share A and its scales. A TC that fails drops out, so the others can finish the queue.
 
-Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm`. A toggle hands each MAC to `mlp_clk`, and a queue of 16 results brings them back. The 400 MHz interface specification does not establish a fabric clock rate.
+Supply board-mapped GDDR6 addresses for B and its scales. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm`. A toggle hands each MAC to `mlp_clk`, and a queue of 16 results brings them back. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 

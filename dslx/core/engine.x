@@ -229,11 +229,11 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
     let sa_base = (high >> u32:64) as u64;
     let sb_base = (high >> u32:128) as u64;
     let c_base = (high >> u32:192) as u64;
-    let dc_bases = a_base | sa_base | sb_base | c_base;
+    let dc_bases = a_base | sa_base | c_base;
     let dc_ok = !TC || ((dc_bases >> u32:40) == u64:0);
     let valid = (kernel == GEMM) && (decode <= u32:1) && (reserved == u32:0) &&
                 (m != u32:0) && (n != u32:0) && (k != u32:0) &&
-                (((dc_bases | b_base) as u5) == u5:0) && dc_ok;
+                (((dc_bases | b_base | sb_base) as u5) == u5:0) && dc_ok;
 
     let blocks = ((k - u32:1) >> u32:5) + u32:1;
     let shares_rows = by_rows(m, n, slot);
@@ -716,9 +716,10 @@ fn test_rejects_bad_descriptors() {
     assert_eq(load(LOW | (Beat:1 << u32:192), HIGH).phase, ERROR);  // Unaligned A
     assert_eq(load(LOW | (Beat:1 << u32:232), HIGH).phase, ERROR);  // A beyond DDR4
     assert_eq(load(LOW, HIGH | (Beat:1 << u32:104)).phase, ERROR);  // A scales beyond DDR4
-    assert_eq(load(LOW, HIGH | (Beat:1 << u32:168)).phase, ERROR);  // B scales beyond DDR4
     assert_eq(load(LOW, HIGH | (Beat:1 << u32:232)).phase, ERROR);  // C beyond DDR4
-    assert_eq(load(LOW, HIGH | (Beat:1 << u32:40)).phase, RUN);  // B is not in DDR4
+    // B and its scales are not in DDR4.
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:40)).phase, RUN);
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:168)).phase, RUN);
 }
 
 #[test]

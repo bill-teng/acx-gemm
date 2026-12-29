@@ -15,7 +15,7 @@ struct Sent {
     id: u3,
 }
 
-// The weight reads of one TC. A pair of beats comes from both readers at once.
+// The reads of weights and their scales of one TC. A pair of beats comes from both readers at once.
 struct Weights {
     ar0_done: bool, ar1_done: bool,
     sent: Sent[64], oldest: u6, reads: u7,
@@ -36,13 +36,13 @@ pub struct State {
     last_read: u1, last_write: u1,
 }
 
-fn is_weights(id: u3) -> bool { (id as u2) == u2:1 }
+fn is_weights(id: u3) -> bool { id as u1 as bool }
 
 fn has_response(s: Weights, g0: MasterIn, g1: MasterIn) -> bool {
     s.reads != u7:0 && if s.second_beat { g1.rvalid } else { g0.rvalid }
 }
 
-// Splits the weight reads of a TC between its two readers, and merges their responses in order.
+// Splits these reads of a TC between its two readers, and merges their responses in order.
 fn read_weights(
     s: Weights, q: MasterOut, takes: bool, g0: MasterIn, g1: MasterIn,
 ) -> (Weights, MasterIn, MasterOut, MasterOut) {
