@@ -1,24 +1,16 @@
-"""AXI4 byte-level scoreboard. One clock step samples both sides before rising."""
+"""Run GEMM jobs on one engine, and compare every value of C with the reference."""
 
 import random
-from collections import defaultdict, deque
 from itertools import groupby
 
 import acx
 import cocotb
 import cocotb.triggers
 import torch
-from cocotb.triggers import Timer
+from memory import BEAT_BYTES, DESCRIPTOR_BYTES, QUEUE, Memory, serve, tick
 
 from reference import gemm, quantize
 
-AXI_SIZE = 5
-BEAT_BYTES = 1 << AXI_SIZE
-BURST_BOUNDARY = 4096
-DESCRIPTOR_BYTES = 64
-QUEUE = 64
-OPERANDS = 4064
-STALL_PROBABILITY = 0.35
 STALL_SLOWDOWN = 1.65
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
@@ -127,6 +119,21 @@ def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, 
     return reads * BEAT_BYTES, written_beats(rows, cols, first, n) * BEAT_BYTES
 
 
+def check_traffic(moved, parts, queue_bytes, memory, k):
+    """Compare the bytes that each port read and wrote with its share of the jobs."""
+    for i, got in enumerate(moved):
+        reads, writes = queue_bytes, 0
+        for (m, n), bases in parts:
+            first = (bases[-1] - memory.end) // 3
+            mine = share(min(m, memory.rows), min(n, memory.cols), i, len(moved))
+            job_reads, job_writes = traffic(*mine, first, memory.n, k)
+            reads += job_reads
+            writes += job_writes
+        assert got == (reads, writes), (
+            f"port {i} read and write bytes {got}, expected {(reads, writes)}"
+        )
+
+
 def check_cycles(cycles: int, limit: int | None, stalls: bool) -> None:
     """Apply a limit, which holds only for the default build (see test_sim.py)."""
     if limit is None or "cycle_limits" not in cocotb.plusargs:
@@ -148,18 +155,16 @@ def inputs(rows, k, generator):
     return elements, exponents
 
 
-def expected(a, b, sa, sb, m, n, k):
+def expected(a, b, k):
+    """Return C as FP24 words. A and B are the elements and scales from `inputs`."""
     blocks = (k + 31) // 32
     stride = (blocks + 31) // 32 * 32
-    a_t = torch.frombuffer(bytearray(a), dtype=torch.uint8).reshape(m, blocks * 32)
-    b_t = torch.frombuffer(bytearray(b), dtype=torch.uint8).reshape(n, blocks * 32)
-    sa_t = torch.frombuffer(bytearray(sa), dtype=torch.uint8).reshape(m, stride)[
-        :, :blocks
-    ]
-    sb_t = torch.frombuffer(bytearray(sb), dtype=torch.uint8).reshape(n, stride)[
-        :, :blocks
-    ]
-    return gemm(a_t, sa_t, b_t, sb_t).reshape(-1).tolist()
+
+    def tensors(matrix):
+        elements, scales = (torch.frombuffer(x, dtype=torch.uint8) for x in matrix)
+        return elements.reshape(-1, blocks * 32), scales.reshape(-1, stride)[:, :blocks]
+
+    return gemm(*tensors(a), *tensors(b)).reshape(-1).tolist()
 
 
 def assert_fp24_equal(got: list[int], want: list[int]) -> None:
@@ -169,30 +174,6 @@ def assert_fp24_equal(got: list[int], want: list[int]) -> None:
         if g != w
     ]
     assert not wrong, f"{len(wrong)} of {len(want)} words differ: {wrong[:4]}"
-
-
-async def tick(d):
-    if isinstance(d, Port):
-        await cocotb.triggers.FallingEdge(d.dut.clk)
-        await Timer(100, unit="ps")
-        return
-    if hasattr(d, "mlp_clk"):
-        # Dual-clock 2:1 ratio: clk at 300 MHz (3332 ps), mlp_clk at 600 MHz (1666 ps).
-        d.clk.value = 1
-        d.mlp_clk.value = 1
-        await Timer(833, unit="ps")
-        d.mlp_clk.value = 0
-        await Timer(833, unit="ps")
-        d.clk.value = 0
-        d.mlp_clk.value = 1
-        await Timer(833, unit="ps")
-        d.mlp_clk.value = 0
-        await Timer(833, unit="ps")
-        return
-    d.clk.value = 1
-    await Timer(1, unit="ns")
-    d.clk.value = 0
-    await Timer(1, unit="ns")
 
 
 def cut(m, n, bases, operands, jobs):
@@ -235,179 +216,41 @@ async def execute(
     rows, cols = (min(m, TILE_ROWS), min(n, TILE_COLUMNS)) if sample else (m, n)
     a, sa = inputs(rows, k, gen)
     b, sb = inputs(cols, k, gen)
-    address = OPERANDS
-    regions = []
-    bases = []
-    for name, data in zip(("a", "b", "sa", "sb"), (a, b, sa, sb)):
-        bases.append(address)
-        regions.append((address, data))
-        address += (
-            len(data)
-            // (rows if name in ("a", "sa") else cols)
-            * (m if name in ("a", "sa") else n)
-        )
-    base = address
-    memory = bytearray([0xA5]) * (3 * rows * cols + 32)
-    parts = list(cut(m, n, [*bases, base], (a, b, sa, sb), jobs))
+    memory = Memory(rows, cols, n, fault, sample)
+    bases = [
+        memory.add(a, rows, m),
+        memory.add(b, cols, n),
+        memory.add(sa, rows, m),
+        memory.add(sb, cols, n),
+        memory.end,
+    ]
+    parts = list(cut(m, n, bases, (a, b, sa, sb), jobs))
     queue = b"".join(
         bytes(acx.gemm_descriptor(*part, k, decode, *part_bases))
         for part, part_bases in parts
     )
     if fault == "descriptor":
         queue += bytes(DESCRIPTOR_BYTES)
-    assert QUEUE + len(queue) <= OPERANDS
-    regions.append((QUEUE, queue))
+    memory.add_queue(queue)
     d.queue_base.value = QUEUE
     d.count.value = len(queue) // DESCRIPTOR_BYTES
     assert d.ready.value
     d.start.value = 1
     await tick(ports[0])
     d.start.value = 0
-    writes = bytearray(3 * rows * cols)
-
-    async def serve(port, rng):
-        # Reads with the same ID finish in order. With stalls, the IDs overtake each other.
-        reads = defaultdict(deque)
-        aws, wds, responses = deque(), deque(), deque()
-        sending = None
-        rd_bytes = wr_bytes = 0
-        held = {}
-
-        def allow():
-            return not stalls or rng.random() > STALL_PROBABILITY
-
-        def fetch(addr):
-            for lo, buf in regions:
-                if lo <= addr < lo + len(buf):
-                    return buf[addr - lo : addr - lo + BEAT_BYTES]
-            assert sample, f"read outside of the operands at {addr:#x}"
-            return bytes(BEAT_BYTES)
-
-        for cycle in range(2000 + m * n * (250 + 60 * ((k + 31) // 32))):
-            port.arready.value = allow()
-            port.awready.value = allow()
-            port.wready.value = allow()
-            if sending is None:
-                due = [
-                    i for i, beats in reads.items() if beats and beats[0][0] <= cycle
-                ]
-                if due and allow():
-                    sending = (
-                        rng.choice(due)
-                        if stalls
-                        else min(due, key=lambda i: reads[i][0])
-                    )
-            port.rvalid.value = sending is not None
-            if sending is not None:
-                _, addr, last = reads[sending][0]
-                port.rid.value = sending
-                port.rlast.value = last
-                source = "fetch" if addr < OPERANDS else "read"
-                port.rresp.value = 2 if fault == source else 0
-                port.rdata.value = int.from_bytes(fetch(addr), "little")
-            responding = bool(responses) and responses[0] <= cycle
-            port.bvalid.value = responding
-            port.bresp.value = 2 if fault == "write" else 0
-            await Timer(100, unit="ps")
-
-            def v(name):
-                return int(getattr(port, name).value)
-
-            if d.done.value:
-                assert bool(d.error.value) == bool(fault)
-                assert not any((*reads.values(), aws, wds, responses))
-                await tick(port)
-                return cycle + 1, rd_bytes, wr_bytes
-            for ch, fields in (
-                ("ar", ("araddr", "arlen", "arid")),
-                ("aw", ("awaddr",)),
-                ("w", ("wdata", "wstrb")),
-            ):
-                if ch in held:
-                    assert v(ch + "valid") and held[ch] == tuple(map(v, fields))
-                if v(ch + "valid") and not v(ch + "ready"):
-                    held[ch] = tuple(map(v, fields))
-                else:
-                    held.pop(ch, None)
-            if v("arvalid") and v("arready"):
-                addr, count, tag = v("araddr"), v("arlen") + 1, v("arid")
-                assert v("arsize") == AXI_SIZE and v("arburst") == 1
-                assert (
-                    addr % BEAT_BYTES == 0
-                    and addr % BURST_BOUNDARY + count * BEAT_BYTES <= BURST_BOUNDARY
-                    and addr + count * BEAT_BYTES <= base
-                )
-                if addr >= OPERANDS:
-                    # The low bits of the ID name the operand: a, b, sa or sb.
-                    kind = tag & 3
-                    assert bases[kind] <= addr < [*bases[1:], base][kind]
-                reads[tag].extend(
-                    (cycle + latency, addr + i * BEAT_BYTES, i == count - 1)
-                    for i in range(count)
-                )
-            if sending is not None and v("rready"):
-                reads[sending].popleft()
-                sending = None
-                rd_bytes += BEAT_BYTES
-            if responding and v("bready"):
-                responses.popleft()
-            if v("awvalid") and v("awready"):
-                aws.append(v("awaddr"))
-                assert (
-                    aws[-1] % BEAT_BYTES == 0
-                    and v("awsize") == AXI_SIZE
-                    and v("awlen") == 0
-                    and v("awburst") == 1
-                )
-            if v("wvalid") and v("wready"):
-                assert v("wlast")
-                wds.append((v("wdata").to_bytes(BEAT_BYTES, "little"), v("wstrb")))
-            if aws and wds and allow():
-                aw, (word, enable) = aws.popleft(), wds.popleft()
-                for off, byte in enumerate(word):
-                    if enable >> off & 1:
-                        row, byte_index = divmod(aw + off - base, 3 * n)
-                        assert row < rows and byte_index < cols * 3
-                        index = row * cols * 3 + byte_index
-                        assert 0 <= index < len(writes) and not writes[index]
-                        memory[index] = byte
-                        writes[index] = 1
-                wr_bytes += BEAT_BYTES
-                responses.append(cycle + latency)
-            await tick(port)
-            if sample and all(writes):
-                port.rst.value = 1
-                await tick(port)
-                port.rst.value = 0
-                return cycle + 1, rd_bytes, wr_bytes
-        raise AssertionError(f"timeout {size} decode={decode}")
-
-    tasks = [
-        cocotb.start_soon(serve(port, random.Random(seed + i)))
-        for i, port in enumerate(ports)
-    ]
+    timeout = 2000 + m * n * (250 + 60 * ((k + 31) // 32))
+    tasks = []
+    for i, port in enumerate(ports):
+        rng = random.Random(seed + i) if stalls else None
+        tasks.append(cocotb.start_soon(serve(d, port, memory, rng, timeout, latency)))
     await cocotb.triggers.Combine(*tasks)
     cycles, rd_bytes, wr_bytes = zip(*(task.result() for task in tasks))
     if fault in ("fetch", "read", "write"):
         return
-    assert all(writes) and memory[-32:] == bytes([0xA5]) * 32
-    got_words = [
-        int.from_bytes(memory[idx * 3 : idx * 3 + 3], "little")
-        for idx in range(rows * cols)
-    ]
-    assert_fp24_equal(got_words, expected(a, b, sa, sb, rows, cols, k))
+    assert_fp24_equal(memory.words(), expected((a, sa), (b, sb), k))
     # The engine is already reading the next tile when a sample ends.
-    for i, got in enumerate(() if sample else zip(rd_bytes, wr_bytes)):
-        reads, writes = len(queue), 0
-        for part, part_bases in parts:
-            first = (part_bases[-1] - base) // 3
-            mine = share(min(part[0], rows), min(part[1], cols), i, len(ports))
-            job_reads, job_writes = traffic(*mine, first, n, k)
-            reads += job_reads
-            writes += job_writes
-        assert got == (reads, writes), (
-            f"port {i} read and write bytes {got}, expected {(reads, writes)}"
-        )
+    if not sample:
+        check_traffic(list(zip(rd_bytes, wr_bytes)), parts, len(queue), memory, k)
     result = {
         "shape": size,
         "decode": decode,
@@ -422,38 +265,6 @@ async def execute(
     }
     cocotb.log.info("%s", result)
     return result
-
-
-class Port:
-    """Slice one engine out of the packed multi-master interface."""
-
-    def __init__(self, dut, index, shadow):
-        self.dut = dut
-        self.index = index
-        self.shadow = shadow
-
-    def __getattr__(self, name):
-        signal = getattr(self.dut, name)
-        width = len(signal) // len(self.dut.arvalid)
-        shift = self.index * width
-        mask = (1 << width) - 1
-        shadow = self.shadow
-
-        class Slice:
-            @property
-            def value(self):
-                return (int(signal.value) >> shift) & mask
-
-            @value.setter
-            def value(self, x):
-                shadow[name] = (shadow.get(name, 0) & ~(mask << shift)) | (
-                    int(x) << shift
-                )
-                signal.value = shadow[name]
-
-        pin = Slice()
-        setattr(self, name, pin)
-        return pin
 
 
 async def reset(d):
