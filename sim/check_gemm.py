@@ -361,17 +361,11 @@ async def sequence_without_reset(d):
     await tick(d)
     for fault in ("fetch", "read", "write", "descriptor", "output"):
         await execute(d, (1, 1, 32), True, True, fault)
-        await execute(d, (5, 40, 1057), False, True, fault, latency=SLOW_MEMORY)
-        # Slow responses, so a write can fail while the bytes of a later row are gathered.
-        await execute(
-            d,
-            (5, 40, 65),
-            False,
-            True,
-            fault,
-            latency=SLOW_MEMORY,
-            outputs=(MXINT8,),
-        )
+        # Slow responses, so a write can fail while the engine gathers the bytes of a later row
+        for size, output in (((5, 40, 1057), FP24), ((5, 40, 65), MXINT8)):
+            await execute(
+                d, size, False, True, fault, latency=SLOW_MEMORY, outputs=(output,)
+            )
     for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
         size, decode, _, _ = FULL_CASES[case]
         for stalls in (False, True):
