@@ -91,6 +91,8 @@ To add a kernel, define its 64-byte descriptor in a new header with an unused `k
 
 The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked multiply-accumulate unit (MAC) with FP24 feedback. The MAC [instantiates Achronix MLP72 macros](#mlp72-macros). These are project-defined TCs. The proprietary Achronix TC microarchitecture remains unverified.
 
+Each core has one MAC. [A design for 8 MACs per core](docs/eight-mac-core.md) is not built yet.
+
 | Traffic | Path | Assignment |
 |---|---|---|
 | B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
