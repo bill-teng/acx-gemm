@@ -263,34 +263,17 @@ fn after_beat(s: State, slot: Slot) -> State {
         State { block: next_block, beat1: true, ..s }
     } else {
         let base_block = if s.two_beats { s.block - u32:1 } else { s.block };
-        let pair_done_block = s.block + u32:1;
-        match s.stream {
-            FIRST => {
-                if has_second(s, slot) {
-                    State { phase: REQUEST, stream: SECOND, block: base_block, beat1: false, ..s }
-                } else if more_blocks {
-                    let need_scale = (pair_done_block & u32:31) == u32:0;
-                    State {
-                        phase: REQUEST,
-                        stream: if need_scale { COMMON_SCALE } else { COMMON },
-                        block: pair_done_block, beat1: false, ..s
-                    }
-                } else {
-                    State { phase: RETIRE, beat1: false, ..s }
-                }
-            },
-            _ => {
-                if more_blocks {
-                    let need_scale = (pair_done_block & u32:31) == u32:0;
-                    State {
-                        phase: REQUEST,
-                        stream: if need_scale { COMMON_SCALE } else { COMMON },
-                        block: pair_done_block, beat1: false, ..s
-                    }
-                } else {
-                    State { phase: RETIRE, beat1: false, ..s }
-                }
-            },
+        if s.stream == FIRST && has_second(s, slot) {
+            State { phase: REQUEST, stream: SECOND, block: base_block, beat1: false, ..s }
+        } else if more_blocks {
+            let need_scale = (next_block & u32:31) == u32:0;
+            State {
+                phase: REQUEST,
+                stream: if need_scale { COMMON_SCALE } else { COMMON },
+                block: next_block, beat1: false, ..s
+            }
+        } else {
+            State { phase: RETIRE, beat1: false, ..s }
         }
     }
 }
