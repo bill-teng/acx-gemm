@@ -14,9 +14,9 @@ from check_gemm import (
     expected,
     inputs,
     share,
-    tick,
 )
 from cocotb.triggers import Timer
+from memory import tick
 
 CORES = int(cocotb.plusargs["num_tc"])
 NAPS = 2 * CORES
@@ -101,7 +101,7 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
         )
         for name, count in count_reads(m, n, k, addr_a).items():
             reads[name] += count
-        jobs.append((m, n, addr_c, expected(a, b, sa, sb, m, n, k)))
+        jobs.append((m, n, addr_c, expected((a, sa), (b, sb), k)))
         addr_b += len(b)
     ddr.append(("queue", addr_queue, descriptors))
     d.queue_base.value = addr_queue

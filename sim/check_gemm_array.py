@@ -2,7 +2,8 @@
 
 import cocotb
 import cocotb.clock
-from check_gemm import Port, check_cycles, execute, reset, shapes
+from check_gemm import check_cycles, execute, reset, shapes
+from memory import Port
 
 # Cycles without stalls until the slowest of four ports finishes, by decode mode.
 PORTS = 4
