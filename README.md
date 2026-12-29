@@ -89,7 +89,7 @@ To add a kernel, define its 64-byte descriptor in a new header with an unused `k
 
 ## TC32 memory topology
 
-The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked XLS multiply-accumulate unit (MAC) with FP24 feedback. These are project-defined TCs. The proprietary Achronix TC microarchitecture and physical MLP72 count per TC remain unverified.
+The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. Each core uses the clocked multiply-accumulate unit (MAC) with FP24 feedback. The MAC [instantiates Achronix MLP72 macros](#mlp72-macros). These are project-defined TCs. The proprietary Achronix TC microarchitecture remains unverified.
 
 | Traffic | Path | Assignment |
 |---|---|---|
@@ -137,7 +137,7 @@ ctest --test-dir build --output-on-failure
 
 [pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. The project does not require a Bazel source build.
 
-The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [mac.x](dslx/math/mac.x) and [engine.x](dslx/core/engine.x).
+The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. The AXI state machine is in [engine.x](dslx/core/engine.x). The MAC is in [mac.v.in](rtl/mac.v.in) and [mac.x](dslx/math/mac.x).
 
 ## Arithmetic contract
 
@@ -145,7 +145,20 @@ For each 32-element block, multiply signed bytes, including −128, and reduce e
 
 FP24 uses sign, eight exponent bits with bias 127 and 15 stored fraction bits. Use nearest-even rounding, flush subnormal results to positive zero, and return signed infinity on overflow. A NaN scale or invalid sum returns `0x7fc000`. The [Python reference](reference/__init__.py) uses PyTorch for quantization and integer tensor products, plus arbitrary-precision integers for alignment. The scalar scoreboard implements the same contract independently of XLS. Quantization saturates to ±127. Raw −128 is also tested.
 
-The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/) and [Achronix UG088](https://www.achronix.com/sites/default/files/docs/Speedster7t_Machine_Learning_Processor_User_Guide_UG088.pdf) inform the model. The reduction order and special-case choices require comparison against the selected vendor configuration.
+The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/) and [Achronix UG088](https://www.achronix.com/sites/default/files/docs/Speedster7t_Machine_Learning_Processor_User_Guide_UG088_0.pdf) inform the model. The reduction order and special-case choices require comparison against the selected vendor configuration.
+
+## MLP72 macros
+
+[mac.v.in](rtl/mac.v.in) instantiates the macros of Achronix's MLP72 libraries, so the MAC does not depend on synthesis to infer an MLP72. If the libraries are missing, the build stops.
+
+| Macro | Per MAC | Work | Sites, from [UG086 v2.0](https://www.achronix.com/sites/default/files/docs/Speedster7t_Component_Library_User_Guide_UG086.pdf#page=187) |
+|---|---|---|---|
+| `ACX_INT_MULT_ADD` | 4 | Sum of 8 signed INT8 products | 1 MLP72 each, and 1 BRAM72K site each as a route-through |
+| `ACX_FP_ADD` | 1 | FP24 accumulation | 1 MLP72 |
+
+[mac.x](dslx/math/mac.x) holds the logic between them, which no macro covers. It adds the four sums, scales and rounds the block to FP24, and handles NaN, which the MLP72 turns into infinity. XLS compiles it into fabric logic.
+
+The site counts come from the documentation, not from a synthesis report. Every macro register is on in the clocked MAC, because UG086 says that maximum speed needs them. The engine waits for each result before it adds the next block to the same value of C, so MAC latency adds to the time of a job.
 
 ## Command and memory layout
 
@@ -181,13 +194,19 @@ The port simulation gives each port its own memory bank. The ports divide each j
 
 ## Vendor validation
 
-The exported clocked MAC is an XLS behavioral implementation. The synthesis scripts target the device and allow inspection of inferred resources. The XLS ASAP7 delay model partitions logic into stages and supplies no FPGA timing guarantee.
+No part of this design has been through Synplify Pro or ACE. After synthesis, compare the MLP72 count in the utilization report with [MLP72 macros](#mlp72-macros). The XLS ASAP7 delay model partitions the fabric logic into stages and supplies no FPGA timing guarantee.
 
-To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `mac` with the same pins as `build/clocked/mac.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
+ACE puts its own library folder on the include path for synthesis. The simulations use the stand-ins in [sim/acx](sim/acx) instead. They follow the documented behavior in UG086 and UG088, and they are not Achronix's models. To simulate with Achronix's own files, set `SIM_INCLUDE_DIRS` to the `libraries` folder of an ACE installation. Encrypted files may need another simulator, which `SIM` selects.
+
+```sh
+cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DSIM_INCLUDE_DIRS=/path/to/ace/libraries
+```
+
+To replay the tests with a different MAC, supply a self-contained Verilator-compatible file defining `mac` with the same pins as `build/clocked/mac.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. The controller waits for that response. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
 
 ```sh
 cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DVENDOR_MAC=/absolute/path/to/mac.sv
 cmake --build build --target vendor_check
 ```
 
-The optional target substitutes that file only in the verification build. It was exercised with a second XLS pipeline depth. No proprietary model is bundled. A vendor primitive adapter, ACE license, VP815 board shell and NoC bindings are site-specific.
+The optional target substitutes that file only in the verification build. It was exercised with a second XLS pipeline depth. No proprietary model is bundled. An ACE license, VP815 board shell and NoC bindings are site-specific.

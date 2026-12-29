@@ -60,7 +60,46 @@ def test_smoke():
 
 
 def test_mac():
-    run("mac")
+    run("mac", testcase="compare")
+
+
+def test_mac_clocked():
+    run("mac_clocked", testcase="compare_clocked")
+
+
+def test_primitives():
+    """The clocked MAC instantiates the MLP72 macros and multiplies nowhere else."""
+
+    def nodes(node):
+        yield node
+        for children in node.values():
+            if isinstance(children, list):
+                for child in children:
+                    yield from nodes(child)
+
+    netlist = json.loads((BUILD / "clocked" / "mac.json").read_text())
+    modules = {module["addr"]: module for module in netlist["modulesp"]}
+    top = next(m for m in modules.values() if m["origName"] == "mac")
+    macros = []
+    for cell in nodes(top):
+        if cell["type"] == "CELL":
+            module = modules[cell["modp"]]
+            params = {
+                n["name"]: n["valuep"][0]["name"]
+                for n in nodes(module)
+                if n.get("isGParam")
+            }
+            if module["origName"].startswith("ACX_"):
+                macros.append((module["origName"], params.get("num_mult")))
+    assert sorted(macros, key=str) == [
+        ("ACX_FP_ADD", None),
+        *[("ACX_INT_MULT_ADD", "32'sh8")] * 4,
+    ]
+    for module in modules.values():
+        if not module["origName"].startswith("ACX_"):
+            assert not {n["type"] for n in nodes(module)} & {"MUL", "MULS"}, module[
+                "origName"
+            ]
 
 
 def test_gemm(operator):

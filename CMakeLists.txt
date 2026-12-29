@@ -28,7 +28,24 @@ function(dslx file)
   add_custom_target(${top} ALL DEPENDS "${rtl}/${top}.sv")
 endfunction()
 dslx(dslx/smoke.x)
-dslx(dslx/math/mac.x)
+
+# mac.sv is the rtl/mac.v.in wrapper followed by the XLS module, in one file that can be copied
+# alone. Extra arguments go to xls_compile, and PIPELINE_STAGES selects the clocked wrapper.
+function(compile_mac dir)
+  set(MAC_DEFINES "")
+  if(ARGN)
+    set(MAC_DEFINES "`define MAC_CLOCKED\n")
+  endif()
+  configure_file(rtl/mac.v.in "${dir}/mac_wrapper.sv" @ONLY)
+  xls_compile(SOURCE dslx/math/mac.x OUTPUT "${dir}/mac_fabric.sv" MODULE mac_fabric ${ARGN})
+  add_custom_command(
+    OUTPUT "${dir}/mac.sv"
+    COMMAND "${CMAKE_COMMAND}" -E cat "${dir}/mac_wrapper.sv" "${dir}/mac_fabric.sv" > "${dir}/mac.sv"
+    DEPENDS "${dir}/mac_wrapper.sv" "${dir}/mac_fabric.sv"
+    VERBATIM)
+endfunction()
+compile_mac("${rtl}")
+add_custom_target(mac ALL DEPENDS "${rtl}/mac.sv")
 add_test(NAME arithmetic COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mac.x")
 add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
   SOURCES "${rtl}/smoke.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS smoke)
@@ -45,16 +62,32 @@ add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
 add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
   "${CMAKE_SOURCE_DIR}/dslx/core/engine.x")
 
-set(MAC_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
+set(MAC_STAGES 4 CACHE STRING "Clocked XLS stages of the MAC logic between the MLP72 macros")
 set(VENDOR_MAC "" CACHE FILEPATH "Optional self-contained clocked vendor MAC Verilog")
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
-xls_compile(SOURCE dslx/math/mac.x OUTPUT "${clocked}/mac.sv" PIPELINE_STAGES ${MAC_STAGES})
+compile_mac("${clocked}" PIPELINE_STAGES ${MAC_STAGES})
 configure_gemm("${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
   SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal
   TARGET_DEPENDS pipeline)
+add_sim(NAME mac_clocked TOP mac MODULE check_mac RTL_DIR "${clocked}"
+  SOURCES "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline)
+if(VERILATOR)
+  # The elaborated clocked MAC, in which test_primitives looks for the MLP72 macros.
+  add_custom_command(
+    OUTPUT "${clocked}/mac.json"
+    COMMAND "${VERILATOR}" --json-only -fno-inline -Wno-fatal --top-module mac
+      "-I${CMAKE_SOURCE_DIR}/sim/acx" --Mdir "${clocked}/mac_json"
+      --json-only-output "${clocked}/mac.json" "${clocked}/mac.sv"
+    DEPENDS "${clocked}/mac.sv"
+    VERBATIM)
+  add_custom_target(mac_json ALL DEPENDS "${clocked}/mac.json")
+  add_dependencies(mac_json pipeline)
+  add_test(NAME primitives COMMAND "${CMAKE_COMMAND}" -E env "BUILD_DIR=${CMAKE_BINARY_DIR}"
+    "${Python3_EXECUTABLE}" -m pytest -q sim/test_sim.py::test_primitives WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
 if(VENDOR_MAC)
   set(vendor_dir "${CMAKE_BINARY_DIR}/vendor")
   get_filename_component(vendor_mac "${VENDOR_MAC}" NAME)

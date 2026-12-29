@@ -8,7 +8,10 @@ endif()
 
 set(SIM_BUILD_ARGS "" CACHE STRING "Extra arguments for every simulator build (;-separated)")
 set(SIM_EXTRA_SOURCES "" CACHE STRING "Extra HDL sources for every simulator build (;-separated)")
-set(SIM_INCLUDE_DIRS "" CACHE STRING "Include directories for every simulator build (;-separated)")
+# The default holds stand-ins for the Achronix files that rtl/mac.v.in includes. Set it to
+# <ACE>/libraries to simulate with Achronix's own.
+set(SIM_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/sim/acx" CACHE STRING
+  "Include directories for every simulator build (;-separated)")
 set(WAVES OFF CACHE BOOL "Record a waveform trace of each simulation")
 
 cmake_path(GET Python3_EXECUTABLE PARENT_PATH _SIM_PYTHON_DIR)
