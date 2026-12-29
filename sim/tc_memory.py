@@ -43,6 +43,7 @@ class Memories:
         self.asked = [0] * CORES
         self.aws, self.wds, self.responses = deque(), deque(), deque()
         self.written = {}
+        self.ddr_writes = 0
         self.touched = [0] * NAPS
         self.counts = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
         # How often the two readers of a core ask together, the second is answered first,
@@ -173,6 +174,7 @@ class Memories:
                     assert address + off not in self.written
                     self.written[address + off] = field(word, off, 8)
             self.responses.append(cycle + DDR_LATENCY)
+            self.ddr_writes += 1
 
     async def serve(self, failed):
         """Answer the array until it is done, and return the cycles.

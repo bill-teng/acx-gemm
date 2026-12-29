@@ -1,6 +1,7 @@
 """Run GEMM jobs on one engine, and compare every value of C with the reference."""
 
 import random
+from itertools import groupby
 
 import acx
 import cocotb
@@ -14,6 +15,7 @@ STALL_SLOWDOWN = 1.65
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
+PACK_WRITES = int(cocotb.plusargs["pack_writes"])
 TILE_COLUMNS = 16
 SEGMENT_BLOCKS = 32
 SLOW_MEMORY = 60
@@ -84,6 +86,25 @@ def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
     return range(m), range(engine, n, engines)
 
 
+def written_beats(rows: range, cols: range, first: int, n: int) -> int:
+    """Beats that one engine writes for its rows and columns of a job.
+
+    A value of C is in one beat, or in two if it crosses a boundary. With packing, the
+    parts that follow each other in one beat of a tile are written together.
+    """
+    total = 0
+    for top in range(0, len(rows), TILE_ROWS):
+        for left in range(0, len(cols), TILE_COLUMNS):
+            beats = []
+            for row in rows[top:][:TILE_ROWS]:
+                for col in cols[left:][:TILE_COLUMNS]:
+                    byte = FP24_BYTES * (first + row * n + col)
+                    last = byte + FP24_BYTES - 1
+                    beats += sorted({byte // BEAT_BYTES, last // BEAT_BYTES})
+            total += len(list(groupby(beats))) if PACK_WRITES else len(beats)
+    return total
+
+
 def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, int]:
     """Bytes one engine reads and writes for its rows and columns of a job.
 
@@ -95,14 +116,7 @@ def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, 
     weights = len(cols) * -(-len(rows) // TILE_ROWS)
     acts = len(rows) * -(-len(cols) // TILE_COLUMNS)
     reads = vector_beats * (weights + acts)
-    # An output that crosses a beat boundary needs a second write.
-    writes = sum(
-        1
-        + (FP24_BYTES * (first + row * n + col) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
-        for row in rows
-        for col in cols
-    )
-    return reads * BEAT_BYTES, writes * BEAT_BYTES
+    return reads * BEAT_BYTES, written_beats(rows, cols, first, n) * BEAT_BYTES
 
 
 def check_traffic(moved, parts, queue_bytes, memory, k):
@@ -287,12 +301,12 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
     selected = cocotb.plusargs.get("op")
     if not selected:
         return {
-            "tail": ((3, 11, 97), False, 246),
-            "scale_boundary": ((1, 3, 1057), True, 353),
-            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1162),
-            "state_read_decode": (shapes(1)["linear.state_read"], True, 775),
-            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5031),
-            "tiles": ((67, 18, 1057), False, 51112),
+            "tail": ((3, 11, 97), False, 247),
+            "scale_boundary": ((1, 3, 1057), True, 354),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1163),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, 776),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5032),
+            "tiles": ((67, 18, 1057), False, 51113),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {

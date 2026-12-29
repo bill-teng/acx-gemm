@@ -95,7 +95,7 @@ fn answer(
     MasterIn {
         arready: weights.arready || grant.arready[tc],
         awready: written, wready: written,
-        bvalid: grant.bvalid && write_reply.tc == tc, bresp: write_reply.resp,
+        bvalid: grant.bvalid[tc], bresp: write_reply.resp,
         ..if has_beat { beat } else { weights }
     }
 }

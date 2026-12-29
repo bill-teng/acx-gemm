@@ -150,12 +150,12 @@ module gemm_array #(
   assign done = &engine_done;
   assign error = done && |engine_error;
   wire [16*387-1:0] requests;
-  wire [16*6-1:0] grants;
+  wire [16*7-1:0] grants;
   wire [518:0] reply;
-  wire [2:0] write_reply;
-  reg [3405:0] dc_state;
-  wire [3405:0] dc_next;
-  always @(posedge clk) dc_state <= rst ? 3406'b0 : dc_next;
+  wire [1:0] write_reply;
+  reg [@DC_STATE_BITS@-1:0] dc_state;
+  wire [@DC_STATE_BITS@-1:0] dc_next;
+  always @(posedge clk) dc_state <= rst ? @DC_STATE_BITS@'b0 : dc_next;
   ddr4_arbiter arbiter(.s(dc_state), .requests(requests), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
     .out({dc_next, grants, reply, write_reply, {dc_arvalid, dc_araddr, dc_rready, dc_awvalid, dc_awaddr, dc_wvalid, dc_wdata, dc_wstrb, dc_bready}}));
   // The router takes the beats of its two readers in turn, and its RREADY is a combinational function
@@ -307,7 +307,7 @@ module gemm_array #(
       .q1(q1),
       .share0(share0),
       .share1(share1),
-      .grant(grants[i*6 +: 6]),
+      .grant(grants[i*7 +: 7]),
       .reply(reply),
       .write_reply(write_reply),
       .g0({arready[(4*i+0)*1 +: 1], buffered_rvalid[(4*i+0)*1 +: 1], buffered_rdata[(4*i+0)*256 +: 256], buffered_rresp[(4*i+0)*2 +: 2], buffered_rlast[(4*i+0)*1 +: 1], rid[(4*i+0)*3 +: 3], awready[(4*i+0)*1 +: 1], wready[(4*i+0)*1 +: 1], bvalid[(4*i+0)*1 +: 1], bresp[(4*i+0)*2 +: 2]}),

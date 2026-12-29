@@ -2,7 +2,8 @@
     parameter [31:0] INDEX = 0,
     parameter [31:0] ENGINES = 1,
     parameter [31:0] TILE_ROWS = @TILE_ROWS@,
-    parameter [31:0] BANKS = @BUFFER_BANKS@
+    parameter [31:0] BANKS = @BUFFER_BANKS@,
+    parameter [0:0] PACK_WRITES = @PACK_WRITES@
 )(
     input wire clk,
 `ifdef GEMM_CLOCKED
@@ -161,7 +162,7 @@
   mac arithmetic(.a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(result));
 `endif
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}),
-    .settings({TILE_ROWS, BANKS}), .all_done(all_done),
+    .settings({TILE_ROWS, BANKS, PACK_WRITES}), .all_done(all_done),
     .bus({arready, rvalid, rdata, rresp, rlast, rid, awready, wready, bvalid, bresp}),
     .result_valid(result_valid), .word(word),
     .out({next_state, {ready, done, error, sharers, absent},

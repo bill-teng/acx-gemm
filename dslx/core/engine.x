@@ -31,6 +31,7 @@ pub struct Slot {
 pub struct Settings {
     tile_rows: u32,  // Rows of A that use the weights before they are replaced, up to 64
     banks: u32,  // 1 or 2
+    pack_writes: bool,  // Packs words of C that are in the same beat into one write
 }
 
 pub struct Status {
@@ -137,6 +138,16 @@ struct Pending {
     ends_tile: bool,
 }
 
+// The beat of C that goes on the bus next. It stays open while the next word belongs in it too,
+// and goes on the bus once it is closed.
+struct WriteBeat {
+    valid: bool,
+    closed: bool,
+    addr: u64,
+    data: Beat,
+    strb: u32,
+}
+
 // Padded to 4096 bits to match gemm.v.in's state register.
 pub struct State {
     phase: u3, failed: bool,
@@ -151,10 +162,11 @@ pub struct State {
     pending: Pending[16], oldest: u4, in_flight: u5,
     sums: Sums[2],
     // Writes
-    word: Place, has_word: bool, split: bool, aw_done: bool, w_done: bool,
+    word: Place, has_word: bool, split: bool,
+    w_beat: WriteBeat, aw_done: bool, w_done: bool,
     c_tile: u64, c_row: u64, c_word: u64,
     responses: u6,
-    pad: uN[1472],
+    pad: uN[1118],
 }
 
 // Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
@@ -479,9 +491,28 @@ fn next_word(s: State, settings: Settings) -> State {
     }
 }
 
-// Sends writes one after another without waiting for their responses.
-fn can_write(s: State) -> bool { s.has_word && s.responses != u6:63 }
-fn write(s: State, needs_split: bool, bus: MasterIn, settings: Settings) -> State {
+// Adds the current part of the current word to the beat, and moves past that part.
+fn pack(s: State, word: u24, settings: Settings) -> State {
+    let (addr, data, strb, needs_split) = write_beat(s.c_word, s.split, word);
+    let sums = s.sums[s.word.bank];
+    let ends_bank = s.word.row == sums.last_row && s.word.column == sums.last_column;
+    let moved = if needs_split {
+        State { split: true, ..s }
+    } else {
+        next_word(State { split: false, ..s }, settings)
+    };
+    // The next bank may be long in coming, so a beat never waits for it.
+    let open = settings.pack_writes && !needs_split && !ends_bank &&
+               (moved.c_word & !u64:31) == addr;
+    let w_beat = WriteBeat {
+        valid: true, closed: !open, addr, data: s.w_beat.data | data, strb: s.w_beat.strb | strb
+    };
+    State { w_beat, ..moved }
+}
+
+// Sends beats one after another without waiting for their responses.
+fn can_write(s: State) -> bool { s.w_beat.closed && s.responses != u6:63 }
+fn write(s: State, word: u24, bus: MasterIn, settings: Settings) -> State {
     let aw_done = s.aw_done || bus.awready;
     let w_done = s.w_done || bus.wready;
     let sent = can_write(s) && aw_done && w_done;
@@ -489,16 +520,15 @@ fn write(s: State, needs_split: bool, bus: MasterIn, settings: Settings) -> Stat
         s
     } else if !sent {
         State { aw_done, w_done, ..s }
-    } else if needs_split {
-        State { split: true, aw_done: false, w_done: false, ..s }
     } else {
-        next_word(State { split: false, aw_done: false, w_done: false, ..s }, settings)
+        State { w_beat: zero!<WriteBeat>(), aw_done: false, w_done: false, ..s }
     };
-    State {
-        responses: s.responses + (sent as u6) - (bus.bvalid as u6),
-        failed: moved.failed || (bus.bvalid && bus.bresp != u2:0),
-        ..moved
-    }
+    let moved = if s.has_word && !moved.w_beat.closed { pack(moved, word, settings) } else { moved };
+    let failed = moved.failed || (bus.bvalid && bus.bresp != u2:0);
+    // A closed beat stays on the bus until it is taken. A failed engine packs no more words, so an
+    // open beat would never close.
+    let w_beat = if failed && !moved.w_beat.closed { zero!<WriteBeat>() } else { moved.w_beat };
+    State { responses: s.responses + (sent as u6) - (bus.bvalid as u6), failed, w_beat, ..moved }
 }
 
 // Holds the result of a queue until all_done, when every engine that shares it has finished.
@@ -506,7 +536,6 @@ fn step<TC: bool>(
     s: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
     result_valid: bool, word: u24,
 ) -> (State, Status, MasterOut, Buffers) {
-    let (awaddr, wdata, wstrb, needs_split) = write_beat(s.c_word, s.split, word);
     let status = Status {
         ready: s.phase == IDLE,
         done: s.phase == DONE || s.phase == ERROR,
@@ -518,8 +547,8 @@ fn step<TC: bool>(
     let bus_out = MasterOut {
         arvalid: s.read.valid, araddr: s.read.addr, arlen: s.read.two_beats as u8,
         arid: s.read.id, rready: true,
-        awvalid: can_write(s) && !s.aw_done, awaddr,
-        wvalid: can_write(s) && !s.w_done, wdata, wstrb,
+        awvalid: can_write(s) && !s.aw_done, awaddr: s.w_beat.addr,
+        wvalid: can_write(s) && !s.w_done, wdata: s.w_beat.data, wstrb: s.w_beat.strb,
         bready: true,
     };
     let filling = bus.rvalid && s.phase == RUN;
@@ -530,12 +559,9 @@ fn step<TC: bool>(
     let moved = request(s, bus.arready, slot, settings);
     let moved = if issues { issue(moved, settings) } else { moved };
     let moved = if result_valid { retire(moved) } else { moved };
-    let moved = write(moved, needs_split, bus, settings);
-    // The buffer returns this word in the next cycle, so its bank must already be full. A word that
-    // is on the bus stays there after a failure.
-    let on_bus = s.has_word && moved.word == s.word;
-    let has_word = s.sums[moved.word.bank].full && moved.sums[moved.word.bank].full &&
-                   (on_bus || !moved.failed);
+    let moved = write(moved, word, bus, settings);
+    // The buffer returns this word in the next cycle, so its bank must already be full.
+    let has_word = s.sums[moved.word.bank].full && moved.sums[moved.word.bank].full && !moved.failed;
     let moved = State { has_word, ..moved };
     let buffers = Buffers {
         fill_weights: filling && to_weights && !fill_scales,
@@ -556,7 +582,7 @@ fn step<TC: bool>(
     let read_failed = bus.rvalid && bus.rresp != u2:0;
 
     let idle = !s.read.valid && s.reads == u10:0 && s.in_flight == u5:0 && !s.has_word &&
-               s.responses == u6:0;
+               !s.w_beat.valid && s.responses == u6:0;
     let job_done = !s.weights.active && !s.acts.active &&
                    !s.weights.banks[u1:0].requested && !s.weights.banks[u1:1].requested &&
                    !s.sums[u1:0].closed && !s.sums[u1:1].closed;
@@ -607,7 +633,7 @@ pub fn tc_engine(
 }
 
 const ALONE = Slot { index: u32:0, engines: u32:1 };
-const SETTINGS = Settings { tile_rows: u32:64, banks: u32:2 };
+const SETTINGS = Settings { tile_rows: u32:64, banks: u32:2, pack_writes: true };
 
 fn tc_step(s: State, cmd: Command, bus: MasterIn) -> (State, Status, MasterOut, Buffers) {
     tc_engine(s, cmd, ALONE, SETTINGS, true, bus, false, u24:0)
@@ -801,6 +827,49 @@ fn test_engine_without_a_share_skips_the_job() {
     let s = begin_job<true>(s, LOW, HIGH, slot);
     assert_eq((s.phase, s.queue_base, s.count), (LOAD, u64:128, u32:1));
     assert_eq(begin_job<true>(s, LOW, HIGH, slot).phase, DONE);
+}
+
+// Writes one row of `columns` words of C from the address `c_word`, on a bus that takes every beat.
+// The next row follows it directly.
+fn write_row(c_word: u64, columns: u4, settings: Settings) -> (u32, u64[4], u32[4], Beat[4]) {
+    let sums = Sums {
+        closed: true, full: true, last_column: columns - u4:1, last_tile: true, ..zero!<Sums>()
+    };
+    let job = Job { c_column_step: u64:3, c_row_step: columns as u64 * u64:3, ..zero!<Job>() };
+    let s = State {
+        phase: RUN, has_word: true, c_word, c_row: c_word, job, sums: [sums, zero!<Sums>()],
+        ..zero!<State>()
+    };
+    let ready = MasterIn { awready: true, wready: true, ..zero!<MasterIn>() };
+    let (_, writes, addrs, strbs, data) = for (_, (s, writes, addrs, strbs, data)):
+        (u32, (State, u32, u64[4], u32[4], Beat[4])) in u32:0..u32:8 {
+        let word = (s.word.column as u24 + u24:1) * u24:0x010101;
+        let (s, _, bus, _) =
+            tc_engine(s, zero!<Command>(), ALONE, settings, true, ready, false, word);
+        if bus.wvalid {
+            (s, writes + u32:1, update(addrs, writes, bus.awaddr), update(strbs, writes, bus.wstrb),
+             update(data, writes, bus.wdata))
+        } else {
+            (s, writes, addrs, strbs, data)
+        }
+    }((s, u32:0, zero!<u64[4]>(), zero!<u32[4]>(), zero!<Beat[4]>()));
+    (writes, addrs, strbs, data)
+}
+
+#[test]
+fn test_packs_neighbours_up_to_a_beat_or_bank_boundary() {
+    // Two words end on the beat boundary. The next row starts in the same beat as the last word.
+    let (writes, addrs, strbs, _) = write_row(u64:26, u4:4, SETTINGS);
+    assert_eq((writes, addrs, strbs), (u32:2, u64[4]:[0, 32, 0, 0], u32[4]:[0xfc000000, 0x3f, 0, 0]));
+
+    // The second word crosses into the next beat, where the third joins it.
+    let (writes, addrs, strbs, data) = write_row(u64:27, u4:3, SETTINGS);
+    assert_eq((writes, addrs, strbs), (u32:2, u64[4]:[0, 32, 0, 0], u32[4]:[0xf8000000, 0x0f, 0, 0]));
+    assert_eq(data[1], (u24:0x030303 ++ u8:0x02) as Beat);
+
+    let alone = Settings { pack_writes: false, ..SETTINGS };
+    let (writes, _, strbs, _) = write_row(u64:27, u4:3, alone);
+    assert_eq((writes, strbs), (u32:4, u32[4]:[0x38000000, 0xc0000000, 0x01, 0x0e]));
 }
 
 #[test]
