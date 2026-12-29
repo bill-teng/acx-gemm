@@ -23,7 +23,7 @@ STALL_SLOWDOWN = 1.65
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
-COMBINE_WRITES = int(cocotb.plusargs["combine_writes"])
+PACK_WRITES = int(cocotb.plusargs["pack_writes"])
 TILE_COLUMNS = 16
 SEGMENT_BLOCKS = 32
 SLOW_MEMORY = 60
@@ -97,7 +97,7 @@ def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
 def written_beats(rows: range, cols: range, first: int, n: int) -> int:
     """Beats that one engine writes for its rows and columns of a job.
 
-    A value of C is in one beat, or in two if it crosses a boundary. With combining, the
+    A value of C is in one beat, or in two if it crosses a boundary. With packing, the
     parts that follow each other in one beat of a tile are written together.
     """
     total = 0
@@ -109,7 +109,7 @@ def written_beats(rows: range, cols: range, first: int, n: int) -> int:
                     byte = FP24_BYTES * (first + row * n + col)
                     last = byte + FP24_BYTES - 1
                     beats += sorted({byte // BEAT_BYTES, last // BEAT_BYTES})
-            total += len(list(groupby(beats))) if COMBINE_WRITES else len(beats)
+            total += len(list(groupby(beats))) if PACK_WRITES else len(beats)
     return total
 
 

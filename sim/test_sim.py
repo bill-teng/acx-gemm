@@ -16,7 +16,7 @@ DEFAULTS = {
     "num_tc": 32,
     "tile_rows": 64,
     "buffer_banks": 2,
-    "combine_writes": 1,
+    "pack_writes": 1,
     "merge_writes": 0,
     "mac_stages": 4,
 }
@@ -60,7 +60,7 @@ def cycle_limits(
     names: Sequence[str] = (
         "tile_rows",
         "buffer_banks",
-        "combine_writes",
+        "pack_writes",
         "mac_stages",
     ),
 ) -> list[str]:

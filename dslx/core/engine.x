@@ -31,7 +31,7 @@ pub struct Slot {
 pub struct Settings {
     tile_rows: u32,  // Rows of A that use the weights before they are replaced, up to 64
     banks: u32,  // 1 or 2
-    combine_writes: bool,  // Merges words of C that are in the same beat into one write
+    pack_writes: bool,  // Packs words of C that are in the same beat into one write
 }
 
 pub struct Status {
@@ -502,7 +502,7 @@ fn pack(s: State, word: u24, settings: Settings) -> State {
         next_word(State { split: false, ..s }, settings)
     };
     // The next bank may be long in coming, so a beat never waits for it.
-    let open = settings.combine_writes && !needs_split && !ends_bank &&
+    let open = settings.pack_writes && !needs_split && !ends_bank &&
                (moved.c_word & !u64:31) == addr;
     let w_beat = WriteBeat {
         valid: true, closed: !open, addr, data: s.w_beat.data | data, strb: s.w_beat.strb | strb
@@ -633,7 +633,7 @@ pub fn tc_engine(
 }
 
 const ALONE = Slot { index: u32:0, engines: u32:1 };
-const SETTINGS = Settings { tile_rows: u32:64, banks: u32:2, combine_writes: true };
+const SETTINGS = Settings { tile_rows: u32:64, banks: u32:2, pack_writes: true };
 
 fn tc_step(s: State, cmd: Command, bus: MasterIn) -> (State, Status, MasterOut, Buffers) {
     tc_engine(s, cmd, ALONE, SETTINGS, true, bus, false, u24:0)
@@ -867,7 +867,7 @@ fn test_packs_neighbours_up_to_a_beat_or_bank_boundary() {
     assert_eq((writes, addrs, strbs), (u32:2, u64[4]:[0, 32, 0, 0], u32[4]:[0xf8000000, 0x0f, 0, 0]));
     assert_eq(data[1], (u24:0x030303 ++ u8:0x02) as Beat);
 
-    let alone = Settings { combine_writes: false, ..SETTINGS };
+    let alone = Settings { pack_writes: false, ..SETTINGS };
     let (writes, _, strbs, _) = write_row(u64:27, u4:3, alone);
     assert_eq((writes, strbs), (u32:4, u32[4]:[0x38000000, 0xc0000000, 0x01, 0x0e]));
 }
