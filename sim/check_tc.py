@@ -8,26 +8,12 @@ import acx
 import cocotb
 import torch
 from check_gemm import assert_fp24_equal, expected, inputs
-from cocotb.triggers import Timer
 from memory import tick
-
-CORES = int(cocotb.plusargs["num_tc"])
-NAPS = 2 * CORES
-DATA_BITS = NAPS * 256
-DC_SIZE = 6
-DC_BYTES = 1 << DC_SIZE
-READ_STALL = 0.2
-WRITE_STALL = 0.35
-RESPONSE_STALL = 0.15
-
-
-def field(word, i, width=1):
-    return (word >> (i * width)) & ((1 << width) - 1)
+from tc_memory import CORES, DC_BYTES, NAPS, Memories
 
 
 async def run(d, decode, k, seed):
     gen = torch.Generator().manual_seed(seed)
-    rng = random.Random(seed)
     # Each core gets three rows, or four columns when there is a single row.
     m, n = (1, 4 * CORES) if decode else (3 * CORES, 3)
     a, sa = inputs(m, k, gen)
@@ -43,127 +29,23 @@ async def run(d, decode, k, seed):
     assert d.ready.value
     await tick(d)
     d.start.value = 0
-    pending = {}
-    sent = set()
-    aw = wd = None
-    response = False
-    touched = [0] * NAPS
-    counts = {"queue": 0, "a": 0, "sa": 0, "sb": 0, "b": 0}
-    early = parallel = 0
-    memory = {}
     ddr = [
         ("queue", addr_queue, queue),
         ("a", addr_a, a),
         ("sa", addr_sa, sa),
         ("sb", addr_sb, sb),
     ]
-    for cycle in range(50000):
-        ar = rng.getrandbits(NAPS)
-        d.arready.value = ar
-        d.dc_arready.value = rar = rng.random() > READ_STALL
-        d.dc_awready.value = wa = rng.random() > WRITE_STALL
-        d.dc_wready.value = ww = rng.random() > WRITE_STALL
-        d.dc_bvalid.value = response
-        data = valid = 0
-        for i, (word, due) in pending.items():
-            if i not in sent and (cycle < due or rng.random() < RESPONSE_STALL):
-                continue
-            sent.add(i)
-            valid |= 1 << i
-            data |= word << (i * 256)
-        d.rdata.value = data & ((1 << DATA_BITS) - 1)
-        d.rvalid.value = valid & ((1 << NAPS) - 1)
-        d.rlast.value = (1 << NAPS) - 1
-        d.dc_rdata.value = data >> DATA_BITS
-        d.dc_rvalid.value = valid >> NAPS
-        d.dc_rlast.value = 1
-        await Timer(1, unit="ns")
-
-        def get(name):
-            return int(getattr(d, name).value)
-
-        assert not get("error")
-        if get("done"):
-            assert not pending and not response and aw is None and wd is None
-            await tick(d)
-            break
-        requests = get("arvalid") & ar
-        accepts = (get("rready") | (get("dc_rready") << NAPS)) & valid
-        assert not (get("awvalid") | get("wvalid"))
-        for i in list(sent):
-            if field(accepts, i):
-                del pending[i]
-                sent.remove(i)
-            elif i < NAPS and i % 2 and i - 1 in pending and not field(valid, i - 1):
-                early += 1
-        if requests:
-            aa = get("araddr")
-            assert get("arlen") == 0
-            for i in range(NAPS):
-                if not field(requests, i):
-                    continue
-                assert i not in pending
-                address = field(aa, i, 64)
-                t = i // 2
-                offset = address - addr_b
-                assert address % 32 == 0 and 0 <= offset < len(b)
-                if decode:
-                    assert offset // (len(b) // n) % CORES == t
-                touched[i] += 1
-                counts["b"] += 1
-                if i % 2 == 0 and field(requests, i + 1):
-                    parallel += 1
-                pending[i] = (
-                    int.from_bytes(b[offset : offset + 32], "little"),
-                    cycle + (5 if i % 2 == 0 else 1),
-                )
-        if rar and get("dc_arvalid"):
-            pos = get("dc_araddr")
-            assert (
-                pos % DC_BYTES == 0
-                and NAPS not in pending
-                and get("dc_arsize") == DC_SIZE
-                and get("dc_arlen") == 0
-            )
-            line = bytearray([0xCD]) * DC_BYTES
-            hits = 0
-            for name, base, buf in ddr:
-                lo, hi = max(pos, base), min(pos + DC_BYTES, base + len(buf))
-                if hi > lo:
-                    line[lo - pos : hi - pos] = buf[lo - base : hi - base]
-                    counts[name] += 1
-                    hits += 1
-            assert hits == 1, hex(pos)
-            pending[NAPS] = (int.from_bytes(line, "little"), cycle + 2)
-        if response and get("dc_bready"):
-            response = False
-        if wa and get("dc_awvalid"):
-            assert aw is None
-            aw = get("dc_awaddr")
-            assert aw % DC_BYTES == 0 and get("dc_awsize") == DC_SIZE
-        if ww and get("dc_wvalid"):
-            assert wd is None
-            wd = (get("dc_wdata"), get("dc_wstrb"))
-        if aw is not None and wd is not None:
-            word, enable = wd
-            for off in range(DC_BYTES):
-                if field(enable, off):
-                    assert (
-                        aw + off not in memory
-                        and addr_c <= aw + off < addr_c + 3 * m * n
-                    )
-                    memory[aw + off] = field(word, off, 8)
-            response = True
-            aw = wd = None
-        await tick(d)
-    else:
-        raise AssertionError("the array never finished")
-    assert all(touched) and all(counts.values()) and parallel and early
+    c = range(addr_c, addr_c + 3 * m * n)
+    memories = Memories(d, random.Random(seed), ddr, (addr_b, b, m, n), c)
+    cycles = await memories.serve()
+    counts = memories.counts
+    assert all(memories.touched) and all(counts.values())
+    assert memories.parallel and memories.early
     assert counts["queue"] == CORES
-    assert len(memory) == 3 * m * n
+    assert len(memories.written) == len(c)
+    data = bytes(memories.written[address] for address in c)
     got_words = [
-        int.from_bytes(bytes(memory[addr_c + 3 * j + h] for h in range(3)), "little")
-        for j in range(m * n)
+        int.from_bytes(data[i : i + 3], "little") for i in range(0, len(data), 3)
     ]
     assert_fp24_equal(got_words, expected((a, sa), (b, sb), k))
     return {
@@ -172,11 +54,11 @@ async def run(d, decode, k, seed):
         "num_tc": CORES,
         "shape": [m, n, k],
         "outputs": m * n,
-        "cycles": cycle + 1,
+        "cycles": cycles,
         "read_beats": counts,
-        "requests_by_nap": touched,
-        "simultaneous_weight_requests": parallel,
-        "second_reader_early_cycles": early,
+        "requests_by_nap": memories.touched,
+        "simultaneous_weight_requests": memories.parallel,
+        "second_reader_early_cycles": memories.early,
     }
 
 
