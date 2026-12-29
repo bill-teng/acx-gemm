@@ -3,7 +3,6 @@
 from collections import deque
 
 import cocotb
-from check_gemm import share
 from cocotb.triggers import Timer
 from memory import tick
 
@@ -18,6 +17,8 @@ RESPONSE_STALL = 0.15
 DDR_LATENCY = 30
 # The second reader of a core is faster, so its beats arrive before the first reader's.
 NAP_LATENCY = (45, 40)
+# Address bits 36 to 33 of each GDDR6 channel, from GDDR6_0 to GDDR6_7 (UG091 v3.2, p. 28)
+CHANNELS = (12, 13, 4, 5, 0, 1, 8, 9, 15, 14, 7, 6, 3, 2, 11, 10)
 
 
 def field(word, i, width=1):
@@ -27,8 +28,8 @@ def field(word, i, width=1):
 class Memories:
     """GDDR6 holds B and its scales, and DDR4 holds the queue, A, its scales and C.
 
-    `ddr` lists the name, address and bytes of each buffer in DDR4. `gddr` does so for GDDR6,
-    with the M and N of the job. With `shared_path`, the two readers of a core return their
+    `ddr` lists the name, address and bytes of each buffer in DDR4. `gddr` does so for the
+    columns of each core in GDDR6. With `shared_path`, the two readers of a core return their
     beats on one path.
     """
 
@@ -105,7 +106,8 @@ class Memories:
                     self.early += self.pending[i - 1][0][2] <= beat[2]
 
     def read_gddr(self, cycle):
-        """Accept the reads of B and its scales. Nothing may be written to GDDR6."""
+        """Accept the reads of B and its scales, which must be for the core that asks."""
+        # Nothing may be written to GDDR6.
         assert not (self.get("awvalid") | self.get("wvalid"))
         valid, ready = self.get("arvalid"), self.get("arready")
         requests = valid & ready
@@ -117,11 +119,10 @@ class Memories:
                 continue
             address = field(addresses, i, 64)
             assert address % 32 == 0
-            ((name, base, buf, m, n),) = (
-                b for b in self.gddr if 0 <= address - b[1] < len(b[2])
-            )
+            hits = [b for b in self.gddr[i // 2] if 0 <= address - b[1] < len(b[2])]
+            assert len(hits) == 1, f"NAP {i} read {address:#x}"
+            ((name, base, buf),) = hits
             offset = address - base
-            assert offset // (len(buf) // n) in share(m, n, i // 2, CORES)[1]
             self.touched[i] += 1
             self.counts[name] += 1
             self.parallel += i % 2 == 0 and field(requests, i + 1)

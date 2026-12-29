@@ -22,13 +22,13 @@ The model assumes a GDDR6 peak of 512 GB/s and memories that never stall. Real m
 
 ## Reading GDDR6 at full speed
 
-Three rules follow from Achronix's guides for [GDDR6 (UG091 v3.2)](https://achronix.com/sites/default/files/docs/Speedster7t_GDDR6_User_Guide_UG091_3.pdf) and [the NoC (UG089 v1.3)](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf). Today's RTL follows none of them, and its simulated memory does not check them.
+Three rules follow from Achronix's guides for [GDDR6 (UG091 v3.2)](https://achronix.com/sites/default/files/docs/Speedster7t_GDDR6_User_Guide_UG091_3.pdf) and [the NoC (UG089 v1.3)](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf). The RTL follows the first one, and the simulated memory checks it.
 
-### Give every core a channel
+### Give every core a channel (done)
 
 GDDR6 has 16 channels of 32 GB/s. Address bits 36 to 33 choose the channel, and consecutive addresses stay in one (UG091, pp. 28 and 31). So a B stored in one piece can be read at a sixteenth of the peak. A NAP has a table that can remap these bits, but ACE cannot configure it yet (UG089, p. 38).
 
-Cores 2c and 2c + 1 read only from channel c. Each needs 16 GB/s, so the two use all of it. The host stores the columns of B, and their scales, in the channel of the core that uses them:
+Cores 2c and 2c + 1 read only from channel c. Each needs 16 GB/s, so the two use all of it. The host must store the columns of B, and their scales, in the channel of the core that uses them:
 
 ```
 channel  = core / 2
@@ -36,7 +36,7 @@ slot     = column - first column of core 2 * channel
 address  = control_id[channel] << 33 | (b_base + slot * stride)
 ```
 
-`b_base` and `sb_base` become offsets that are the same in every channel. A channel holds 1 GB (UG091, p. 31). The control IDs are not in order, so they need a table. This placement depends on N and on how columns are split, so the host and the engine must use the same rule. It also needs every job to split by columns.
+`b_base` and `sb_base` are offsets that are the same in every channel. A channel holds 1 GB (UG091, p. 31). The control IDs are not in order, so `tc_array.v.in` has a table. This placement depends on N and on how columns are split, so the host and the engine must use the same rule. If a job splits its columns in units of 32, as one that writes MXINT8 may, B needs a different placement unless N is a multiple of 1,024.
 
 ### Read in bursts of 16 beats
 
@@ -58,12 +58,12 @@ There are 64 NAPs on 8 rows of the NoC, and at full speed each row carries 512 G
 
 ## Changes to the data paths
 
-Eight MACs on top of the original data paths would mostly wait. Each of these limits holds them back on its own. The first is already fixed.
+Eight MACs on top of the original data paths would mostly wait. Each of these limits holds them back on its own. The first and the last are fixed.
 
 1. **B's scales are in GDDR6 (done).** They were in DDR4. The cores read one scale byte for every 32 weight bytes. At full GDDR6 speed that is about 53 bytes per `clk`, and DDR4 moves 64 for everything. A core also reads its scales one 32-byte beat at a time, which would waste half of each line. With the scales in DDR4, 8 rows would keep the MACs 41% busy instead of 76%.
 2. **Weights get both readers and a read channel of their own.** The pair router passes on one 32-byte beat per `clk`, 60% of the peak. Over the text layers, that costs 61% more time with 1 row and 52% with 8. The engine also has one address channel for DDR4 and GDDR6.
-3. **C is written in 64-byte lines.** Today every 3-byte value takes a DDR4 write of its own. That alone holds 8 rows to 39%. #16 packs values into 32-byte beats and can merge beats in the arbiter, so it is the place to start. A core must also own neighbouring columns, so that its values share a line. A job that writes C as MXINT8 does not need this.
-4. **Every job splits by columns.** Today a job with 32 rows or more is split by rows. Each core then reads all of B, and DDR4 must send different rows to each core. With one rule, B has one placement, and DDR4 sends each line of A once. Narrow jobs with many rows get slower. 1024 × 64 × 1024 takes 28% longer than with a split by rows.
+3. **C is written in 64-byte lines.** Today every 3-byte value takes a DDR4 write of its own. That alone holds 8 rows to 39%. #16 packs values into 32-byte beats and can merge beats in the arbiter, so it is the place to start. A core owns neighbouring columns, so its values already share lines. A job that writes C as MXINT8 does not need this.
+4. **Every job splits by columns (done).** A job with 32 rows or more used to split by rows. Each core then read all of B, and DDR4 had to send different rows to each core. With one rule, B has one placement, and DDR4 sends each line of A once. Jobs with many rows and few columns got slower. Without memory stalls, 128 × 64 × 256 went from 9,946 to 13,710 cycles, and 96 × 3 × 97 from 847 to 3,679, because 3 columns occupy only 3 cores.
 
 ## Choosing the shape
 
@@ -152,13 +152,11 @@ That is 1,216 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, s
 
 ## Order of work
 
-B's scales have moved. Each part that is left can be tested before the next one starts, and the first four also make sense with one MAC.
+B's scales have moved, every job splits into neighbouring columns, and each core reads B from its own channel. Each part that is left can be tested before the next one starts, and the first two also make sense with one MAC.
 
-1. Give each core neighbouring columns in every job.
-2. Make the simulated GDDR6 follow the guides. A NAP takes 16 reads with one ID, and a core may only use its own channel.
-3. Place B by channel, and read it in bursts. This changes the memory layout that the host must provide.
-4. Give weights a read channel of their own, and deliver from both readers at once.
-5. Add the lanes and steps.
-6. Pack C into 64-byte lines, starting from #16.
+1. Let a simulated NAP take only 16 reads with one ID, and read B in bursts.
+2. Give weights a read channel of their own, and deliver from both readers at once.
+3. Add the lanes and steps.
+4. Pack C into 64-byte lines, starting from #16.
 
 Most of these parts change `engine.x` and the simulated memories, so one owner should do them in turn. The block RAM and timing questions need only a lane, so a synthesis run of 8 lanes can start as soon as ACE is available, next to the other parts.

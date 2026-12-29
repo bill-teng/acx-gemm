@@ -15,7 +15,7 @@ from check_gemm import (
     share,
 )
 from memory import tick
-from tc_memory import CORES, DC_BYTES, NAPS, Memories
+from tc_memory import CHANNELS, CORES, DC_BYTES, NAPS, Memories
 
 QUEUE = 0x80000
 
@@ -23,7 +23,7 @@ QUEUE = 0x80000
 def count_reads(m, n, k, addr_a):
     """DDR4 lines and GDDR6 beats that the cores read for one job.
 
-    Cores that split the columns share their reads of A. Core 0 takes part in all of them.
+    The cores share their reads of A. Core 0 takes part in all of them.
     """
     blocks = -(-k // 32)
     segments = range(0, blocks, SEGMENT_BLOCKS)
@@ -58,11 +58,12 @@ def lay_out(sizes, gen):
     Returns the buffers of DDR4 and of GDDR6 (see Memories), the M, N, address and values of
     each C, and how many reads the cores make.
     """
-    ddr, gddr, results = [], [], []
+    ddr, results = [], []
+    gddr = [[] for _ in range(CORES)]
     descriptors = b""
     reads = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
-    # B and its scales are beyond the addresses of DDR4.
-    end, addr_b = 0x100000, 1 << 40
+    # B and its scales have the same offsets in every GDDR6 channel.
+    end, addr_b = 0x100000, 0x100000
     for m, n, k in sizes:
         a, sa = inputs(m, k, gen)
         b, sb = inputs(n, k, gen)
@@ -76,9 +77,18 @@ def lay_out(sizes, gen):
             addresses.append(end + (32 if name == "a" else 0))
             end = -(-(addresses[-1] + size) // DC_BYTES) * DC_BYTES
         addr_a, addr_sa, addr_c = addresses
-        addr_sb = addr_b + len(b)
+        shares = [share(m, n, core, CORES)[1] for core in range(CORES)]
+        # The first channel has the most columns.
+        most = sum(map(len, shares[:2]))
+        addr_sb = addr_b + most * (len(b) // n)
         ddr += [("a", addr_a, a), ("sa", addr_sa, sa)]
-        gddr += [("b", addr_b, b, m, n), ("sb", addr_sb, sb, m, n)]
+        for core, columns in enumerate(shares):
+            channel = CHANNELS[core // 2] << 33
+            skipped = columns.start - shares[core & ~1].start
+            for name, base, buf in (("b", addr_b, b), ("sb", addr_sb, sb)):
+                stride = len(buf) // n
+                mine = buf[columns.start * stride : columns.stop * stride]
+                gddr[core].append((name, channel + base + skipped * stride, mine))
         descriptors += bytes(
             acx.gemm_descriptor(
                 m, n, k, m == 1, addr_a, addr_b, addr_sa, addr_sb, addr_c
@@ -87,7 +97,7 @@ def lay_out(sizes, gen):
         for name, count in count_reads(m, n, k, addr_a).items():
             reads[name] += count
         results.append((m, n, addr_c, expected((a, sa), (b, sb), k)))
-        addr_b = addr_sb + len(sb)
+        addr_b = addr_sb + most * (len(sb) // n)
     ddr.append(("queue", QUEUE, descriptors))
     return ddr, gddr, results, reads
 
@@ -179,7 +189,7 @@ async def reset(d):
 
 @cocotb.test()
 async def tc_array(d):
-    """Time a job that is split by rows, and one that is split by columns."""
+    """Time a job with three rows and one with a single row."""
     await reset(d)
     # An empty queue is an error. So is an address beyond DDR4, which must never wrap
     # into another tensor.
@@ -191,18 +201,19 @@ async def tc_array(d):
         assert d.done.value and d.error.value and not d.dc_arvalid.value
         d.start.value = 0
         await tick(d)
-    # Each core gets three rows, or four columns when there is a single row.
+    # Each core gets three columns, and then four.
     # Memory always stalls at random here, so the limits leave about 10%.
-    for size, limit in (((3 * CORES, 3, 97), 1350), ((1, 4 * CORES, 128), 510)):
+    for size, limit in (((3, 3 * CORES, 97), 1350), ((1, 4 * CORES, 128), 510)):
         check_cycles(await run(d, [size], 815), limit, stalls=False)
 
 
-# Some cores have nothing to do in the first job. In the others, only the first three cores
-# go over A, or over the weights, a second time.
+# Some cores have nothing to do in the first job. In the second, only the first three cores go
+# over A a second time. The last has more rows than columns, and every core goes over its
+# weights twice.
 UNEVEN = [
     (1, 3, 1057),
     (1, TILE_COLUMNS * CORES + 3, 33),
-    (TILE_ROWS * CORES + 3, 1, 33),
+    (TILE_ROWS + 3, CORES + 1, 33),
 ]
 
 

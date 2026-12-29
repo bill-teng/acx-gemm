@@ -69,6 +69,7 @@ const ERROR = u3:4;
 
 const GEMM = u32:1;
 const DESCRIPTOR_BYTES = u64:64;
+const CHANNEL_BITS = u64:30;  // Of an address within a GDDR6 channel, which holds 1 GB
 const WORD_BYTES = u64:3;  // Of one value of C
 
 // A row of A or a column of B. Also the distance from one of this engine's vectors to the next.
@@ -193,9 +194,6 @@ fn finish_job<TC: bool>(s: State, slot: Slot) -> State {
     }
 }
 
-// Engines take turns by row, or split the columns if there are too few rows to go around.
-fn by_rows(m: u32, n: u32, slot: Slot) -> bool { m >= slot.engines || m >= n }
-
 // Cuts `size` vectors into units of 2^unit_bits, and gives each engine the next run of units. No
 // engine has more units than the one before it, or two more than any other. The last unit may be
 // partial. A unit must divide TILE_COLUMNS, which `next_read` relies on.
@@ -215,18 +213,16 @@ fn split(size: u32, unit_bits: u32, slot: Slot) -> Share {
     Share { first, count, least: least << unit_bits, more }
 }
 
-// The vectors of one matrix from `first` on, `step` apart.
-fn axis(base: u64, scale_base: u64, blocks: u32, first: u32, step: u32, left: u32) -> Axis {
+// `left` neighbouring vectors of one matrix. `first` is the place of the first one in memory.
+fn axis(base: u64, scale_base: u64, blocks: u32, first: u32, left: u32) -> Axis {
     let stride = (blocks as u64) << u32:5;
     let scale_stride = ((blocks as u64) + u64:31) & !u64:31;
-    let (first, step_vectors) = (first as u64, step as u64);
+    let first = first as u64;
     Axis {
         first: Vector {
             addr: base + first * stride, scale_addr: scale_base + first * scale_stride, left
         },
-        step: Vector {
-            addr: step_vectors * stride, scale_addr: step_vectors * scale_stride, left: step
-        },
+        step: Vector { addr: stride, scale_addr: scale_stride, left: u32:1 },
     }
 }
 
@@ -262,30 +258,33 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
     let c_base = (high >> u32:192) as u64;
     let dc_bases = a_base | sa_base | c_base;
     let dc_ok = !TC || ((dc_bases >> u32:40) == u64:0);
+    let channel_ok = !TC || (((b_base | sb_base) >> CHANNEL_BITS) == u64:0);
     let valid = (kernel == GEMM) && (decode <= u32:1) && (reserved == u32:0) &&
                 (m != u32:0) && (n != u32:0) && (k != u32:0) &&
-                (((dc_bases | b_base | sb_base) as u5) == u5:0) && dc_ok;
+                (((dc_bases | b_base | sb_base) as u5) == u5:0) && dc_ok && channel_ok;
 
     let blocks = ((k - u32:1) >> u32:5) + u32:1;
-    let shares_rows = by_rows(m, n, slot);
-    let alone = Slot { index: u32:0, engines: u32:1 };
-    let row_slot = if shares_rows { slot } else { alone };
-    let rows_left = if row_slot.index < m { m - row_slot.index } else { u32:0 };
-    let rows = axis(a_base, sa_base, blocks, row_slot.index, row_slot.engines, rows_left);
-    let share = split(n, u32:0, if shares_rows { alone } else { slot });
-    let columns = axis(b_base, sb_base, blocks, share.first, u32:1, share.count);
-    let row_bytes = (n as u64) * WORD_BYTES;
-    let c_first = c_base + (row_slot.index as u64) * row_bytes + (share.first as u64) * WORD_BYTES;
+    let rows = axis(a_base, sa_base, blocks, u32:0, m);
+    let unit_bits = u32:0;
+    let share = split(n, unit_bits, slot);
+    // A GDDR6 channel holds only the columns of its two TCs.
+    let channel_first = if TC {
+        split(n, unit_bits, Slot { index: slot.index & !u32:1, ..slot }).first
+    } else {
+        u32:0
+    };
+    let columns = axis(b_base, sb_base, blocks, share.first - channel_first, share.count);
+    let c_first = c_base + (share.first as u64) * WORD_BYTES;
     if !valid {
         State { phase: ERROR, ..zero!<State>() }
-    } else if rows.first.left == u32:0 || columns.first.left == u32:0 {
+    } else if share.count == u32:0 {
         finish_job<TC>(s, slot)
     } else {
         State {
             phase: RUN, queue_base: s.queue_base, count: s.count,
             job: Job {
                 blocks, rows, columns, least: share.least, more: share.more,
-                c_row_step: (rows.step.left as u64) * row_bytes,
+                c_row_step: (n as u64) * WORD_BYTES,
             },
             weights: begin_stream(columns, rows), acts: begin_stream(rows, columns),
             c_tile: c_first, c_row: c_first, c_word: c_first,
@@ -328,8 +327,7 @@ fn next_read<WEIGHTS: bool>(
     let vectors = if WEIGHTS { TILE_COLUMNS } else { settings.tile_rows };
     let last_vector = !more || s.index as u32 + u32:1 == vectors;
     let ends_bank = ends_vector && (last_vector || !WEIGHTS);
-    // Engines that split the columns all read the same rows, as long as they have a tile left.
-    let shared = !WEIGHTS && axis.step.left == u32:1;
+    // All engines read the same rows, as long as they have a tile left.
     // Of this engine's columns, those in earlier tiles. With `more` 0, `least` may have wrapped to 0.
     let done = job.columns.first.left - s.others_left;
     let sharers = if done < job.least || job.more == u32:0 { slot.engines } else { job.more };
@@ -342,7 +340,7 @@ fn next_read<WEIGHTS: bool>(
             s.vector.scale_addr + (segment as u64)
         },
         two_beats, id: s.bank ++ (!s.has_scales) as u1 ++ WEIGHTS as u1,
-        sharers: if shared { sharers as u6 } else { u6:0 },
+        sharers: if WEIGHTS { u6:0 } else { sharers as u6 },
     };
     let bank = Bank {
         requested: ends_bank,
@@ -752,9 +750,30 @@ fn test_rejects_bad_descriptors() {
     assert_eq(load(LOW | (Beat:1 << u32:232), HIGH).phase, ERROR);  // A beyond DDR4
     assert_eq(load(LOW, HIGH | (Beat:1 << u32:104)).phase, ERROR);  // A scales beyond DDR4
     assert_eq(load(LOW, HIGH | (Beat:1 << u32:232)).phase, ERROR);  // C beyond DDR4
-    // B and its scales are not in DDR4.
-    assert_eq(load(LOW, HIGH | (Beat:1 << u32:40)).phase, RUN);
-    assert_eq(load(LOW, HIGH | (Beat:1 << u32:168)).phase, RUN);
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:29)).phase, RUN);
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:30)).phase, ERROR);  // B beyond its GDDR6 channel
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:157)).phase, RUN);
+    assert_eq(load(LOW, HIGH | (Beat:1 << u32:158)).phase, ERROR);  // B scales beyond theirs
+}
+
+#[test]
+fn test_two_tcs_keep_their_columns_in_one_channel() {
+    // Five engines split 12 columns of 33 blocks into 3, 3, 2, 2 and 2.
+    let shape = u32:1056 ++ u32:12 ++ u32:1 ++ u32:0 ++ GEMM;
+    let s = State { phase: LOAD, count: u32:1, ..zero!<State>() };
+    let high = u64:0 ++ u64:0x8000 ++ u64:0 ++ u64:0x1000;
+    let columns_before = u64[5]:[0, 3, 0, 2, 0];
+    for (index, ()) in u32:0..u32:5 {
+        let slot = Slot { index, engines: u32:5 };
+        let v = begin_job<true>(s, uN[96]:0 ++ shape, high, slot).job.columns.first;
+        let before = columns_before[index];
+        assert_eq(v.addr, u64:0x1000 + before * u64:1056);
+        assert_eq(v.scale_addr, u64:0x8000 + before * u64:64);
+    }(());
+    // One memory holds all columns for engines with AXI ports of their own.
+    let slot = Slot { index: u32:3, engines: u32:5 };
+    let v = begin_job<false>(s, uN[96]:0 ++ shape, high, slot).job.columns.first;
+    assert_eq((v.addr, v.scale_addr), (u64:0x1000 + u64:8 * u64:1056, u64:0x8000 + u64:8 * u64:64));
 }
 
 #[test]
@@ -827,8 +846,8 @@ fn check_sharers<ENGINES: u32>(n: u32, unit_bits: u32) {
     for (index, ()) in u32:0..ENGINES {
         let slot = Slot { index, engines: ENGINES };
         let share = split(n, unit_bits, slot);
-        let rows = axis(u64:0, u64:0, u32:1, u32:0, u32:1, u32:1);
-        let columns = axis(u64:0, u64:0, u32:1, share.first, u32:1, share.count);
+        let rows = axis(u64:0, u64:0, u32:1, u32:0, u32:1);
+        let columns = axis(u64:0, u64:0, u32:1, share.first, share.count);
         let job = Job {
             blocks: u32:1, rows, columns, least: share.least, more: share.more, ..zero!<Job>()
         };
@@ -891,9 +910,9 @@ fn check_shares<ENGINES: u32>(m: u32, n: u32, most: u32) {
 #[test]
 fn test_engines_share_a_job() {
     check_shares<u32:1>(u32:3, u32:7, u32:21);
-    check_shares<u32:3>(u32:4, u32:5, u32:10);  // By row, two rows at most
-    check_shares<u32:4>(u32:3, u32:9, u32:9);  // By column, three at most
-    check_shares<u32:5>(u32:4, u32:2, u32:2);  // By row, since it has more rows
+    check_shares<u32:3>(u32:4, u32:5, u32:8);  // Two columns at most
+    check_shares<u32:4>(u32:3, u32:9, u32:9);  // Three columns at most
+    check_shares<u32:5>(u32:4, u32:2, u32:4);  // Three engines have nothing to do
     check_shares<u32:32>(u32:1, u32:40, u32:2);
 }
 
