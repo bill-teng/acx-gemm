@@ -1,30 +1,3 @@
-// Holds the beats of one NAP until the router takes them. The router has at most 16 reads of up to
-// 16 beats in flight on each NAP, and frees one only when it takes its last beat. So 256 entries are
-// always enough.
-module read_buffer(
-  input wire clk,
-  input wire rst,
-  input wire push,
-  input wire [258:0] beat,
-  input wire pop,
-  output wire valid,
-  output wire [258:0] head
-);
-  reg [258:0] beats [0:255];
-  reg [8:0] written, taken;
-  always @(posedge clk) begin
-    if (push) beats[written[7:0]] <= beat;
-    if (rst) begin
-      written <= 9'b0;
-      taken <= 9'b0;
-    end else begin
-      if (push) written <= written + 9'd1;
-      if (pop) taken <= taken + 9'd1;
-    end
-  end
-  assign valid = written != taken;
-  assign head = beats[taken[7:0]];
-endmodule
 module gemm_array #(
   parameter NUM_TC = @NUM_TC@,
   parameter NAPS = NUM_TC * 2,
@@ -159,12 +132,15 @@ module gemm_array #(
   always @(posedge clk) dc_state <= rst ? 3406'b0 : dc_next;
   ddr4_arbiter arbiter(.s(dc_state), .requests(requests), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
     .out({dc_next, grants, reply, write_reply, {dc_arvalid, dc_araddr, dc_rready, dc_awvalid, dc_awaddr, dc_wvalid, dc_wdata, dc_wstrb, dc_bready}}));
-  // The router takes the beats of its two readers in turn, and its RREADY is a combinational function
-  // of RVALID, which AXI forbids. So each NAP accepts every beat into a buffer for the router.
-  wire [NAPS-1:0] buffered_rvalid, buffered_rlast, pop;
-  wire [NAPS*256-1:0] buffered_rdata;
-  wire [NAPS*2-1:0] buffered_rresp;
+  // The TCs have room for every beat of B that they ask for, and write nothing to GDDR6.
   assign rready = {NAPS{1'd1}};
+  assign arid = {NAPS{3'd0}};
+  assign awvalid = {NAPS{1'd0}};
+  assign awaddr = {NAPS{64'd0}};
+  assign wvalid = {NAPS{1'd0}};
+  assign wdata = {NAPS{256'd0}};
+  assign wstrb = {NAPS{32'd0}};
+  assign bready = {NAPS{1'd0}};
   // Two TCs share a GDDR6 channel, and the engines address memory within it. These are the control
   // IDs of the channels of GDDR6_0 to GDDR6_7 on the AC7t1500, with GDDR6_0 last (UG091 v3.2, p. 28).
   localparam [63:0] CHANNEL_IDS = 64'hab23_67ef_9810_54dc;
@@ -172,17 +148,14 @@ module gemm_array #(
   genvar i;
   generate for(i=0;i<NAPS;i=i+1) begin: nap
     assign araddr[i*64 +: 64] = {27'b0, CHANNEL_IDS[(i/4)*4 +: 4], offsets[i*64 +: 33]};
-    read_buffer reads(.clk(clk), .rst(rst), .push(rvalid[i]),
-      .beat({rdata[i*256 +: 256], rresp[i*2 +: 2], rlast[i]}), .pop(pop[i]), .valid(buffered_rvalid[i]),
-      .head({buffered_rdata[i*256 +: 256], buffered_rresp[i*2 +: 2], buffered_rlast[i]}));
   end endgenerate
   generate for(i=PAIRS;i<16;i=i+1) begin: unused_pair
     assign requests[i*387 +: 387] = 387'b0;
   end endgenerate
   generate for(i=0;i<PAIRS;i=i+1) begin: pair
-    reg [1261:0] s;
-    wire [1261:0] ns;
-    always @(posedge clk) s <= rst ? 1262'b0 : ns;
+    reg [1047:0] s;
+    wire [1047:0] ns;
+    always @(posedge clk) s <= rst ? 1048'b0 : ns;
     wire [431:0] q0;
     wire [268:0] p0;
     wire [6:0] share0;
@@ -200,6 +173,14 @@ module gemm_array #(
       .error(engine_error[2*i+0]),
       .sharers(share0[1 +: 6]),
       .absent(share0[0]),
+      .b_arready(arready[4*i +: 2]),
+      .b_rvalid(rvalid[4*i +: 2]),
+      .b_rdata(rdata[4*i*256 +: 512]),
+      .b_rresp(rresp[4*i*2 +: 4]),
+      .b_rlast(rlast[4*i +: 2]),
+      .b_arvalid(arvalid[4*i +: 2]),
+      .b_araddr(offsets[4*i*64 +: 128]),
+      .b_arlen(arlen[4*i*8 +: 16]),
       .arsize(),
       .awsize(),
       .arburst(),
@@ -240,10 +221,6 @@ module gemm_array #(
     wire [431:0] q1;
     wire [268:0] p1;
     wire [6:0] share1;
-    wire [268:0] g2_in;
-    wire [268:0] g3_in;
-    wire [431:0] g2_out;
-    wire [431:0] g3_out;
     if (2*i+1 < NUM_TC) begin: has_tc1
       gemm #(.INDEX(2*i+1), .ENGINES(NUM_TC)) tc1(
         .clk(clk),
@@ -259,6 +236,14 @@ module gemm_array #(
         .error(engine_error[2*i+1]),
         .sharers(share1[1 +: 6]),
         .absent(share1[0]),
+        .b_arready(arready[(4*i+2) +: 2]),
+        .b_rvalid(rvalid[(4*i+2) +: 2]),
+        .b_rdata(rdata[(4*i+2)*256 +: 512]),
+        .b_rresp(rresp[(4*i+2)*2 +: 4]),
+        .b_rlast(rlast[(4*i+2) +: 2]),
+        .b_arvalid(arvalid[(4*i+2) +: 2]),
+        .b_araddr(offsets[(4*i+2)*64 +: 128]),
+        .b_arlen(arlen[(4*i+2)*8 +: 16]),
         .arsize(),
         .awsize(),
         .arburst(),
@@ -296,15 +281,9 @@ module gemm_array #(
         .rvalid(p1[267 +: 1]),
         .arready(p1[268 +: 1])
       );
-      assign g2_in = {arready[(4*i+2)*1 +: 1], buffered_rvalid[(4*i+2)*1 +: 1], buffered_rdata[(4*i+2)*256 +: 256], buffered_rresp[(4*i+2)*2 +: 2], buffered_rlast[(4*i+2)*1 +: 1], rid[(4*i+2)*3 +: 3], awready[(4*i+2)*1 +: 1], wready[(4*i+2)*1 +: 1], bvalid[(4*i+2)*1 +: 1], bresp[(4*i+2)*2 +: 2]};
-      assign g3_in = {arready[(4*i+3)*1 +: 1], buffered_rvalid[(4*i+3)*1 +: 1], buffered_rdata[(4*i+3)*256 +: 256], buffered_rresp[(4*i+3)*2 +: 2], buffered_rlast[(4*i+3)*1 +: 1], rid[(4*i+3)*3 +: 3], awready[(4*i+3)*1 +: 1], wready[(4*i+3)*1 +: 1], bvalid[(4*i+3)*1 +: 1], bresp[(4*i+3)*2 +: 2]};
-      assign {arvalid[(4*i+2)*1 +: 1], offsets[(4*i+2)*64 +: 64], arlen[(4*i+2)*8 +: 8], arid[(4*i+2)*3 +: 3], pop[(4*i+2)*1 +: 1], awvalid[(4*i+2)*1 +: 1], awaddr[(4*i+2)*64 +: 64], wvalid[(4*i+2)*1 +: 1], wdata[(4*i+2)*256 +: 256], wstrb[(4*i+2)*32 +: 32], bready[(4*i+2)*1 +: 1]} = g2_out;
-      assign {arvalid[(4*i+3)*1 +: 1], offsets[(4*i+3)*64 +: 64], arlen[(4*i+3)*8 +: 8], arid[(4*i+3)*3 +: 3], pop[(4*i+3)*1 +: 1], awvalid[(4*i+3)*1 +: 1], awaddr[(4*i+3)*64 +: 64], wvalid[(4*i+3)*1 +: 1], wdata[(4*i+3)*256 +: 256], wstrb[(4*i+3)*32 +: 32], bready[(4*i+3)*1 +: 1]} = g3_out;
     end else begin: no_tc1
       assign q1 = 432'b0;
       assign share1 = 7'b0;
-      assign g2_in = 269'b0;
-      assign g3_in = 269'b0;
     end
     fabric router(
       .s(s),
@@ -316,13 +295,7 @@ module gemm_array #(
       .grant(grants[i*6 +: 6]),
       .reply(reply),
       .write_reply(write_reply),
-      .g0({arready[(4*i+0)*1 +: 1], buffered_rvalid[(4*i+0)*1 +: 1], buffered_rdata[(4*i+0)*256 +: 256], buffered_rresp[(4*i+0)*2 +: 2], buffered_rlast[(4*i+0)*1 +: 1], rid[(4*i+0)*3 +: 3], awready[(4*i+0)*1 +: 1], wready[(4*i+0)*1 +: 1], bvalid[(4*i+0)*1 +: 1], bresp[(4*i+0)*2 +: 2]}),
-      .g1({arready[(4*i+1)*1 +: 1], buffered_rvalid[(4*i+1)*1 +: 1], buffered_rdata[(4*i+1)*256 +: 256], buffered_rresp[(4*i+1)*2 +: 2], buffered_rlast[(4*i+1)*1 +: 1], rid[(4*i+1)*3 +: 3], awready[(4*i+1)*1 +: 1], wready[(4*i+1)*1 +: 1], bvalid[(4*i+1)*1 +: 1], bresp[(4*i+1)*2 +: 2]}),
-      .g2(g2_in),
-      .g3(g3_in),
-      .out({ns, p0, p1, requests[i*387 +: 387], {arvalid[(4*i+0)*1 +: 1], offsets[(4*i+0)*64 +: 64], arlen[(4*i+0)*8 +: 8], arid[(4*i+0)*3 +: 3], pop[(4*i+0)*1 +: 1], awvalid[(4*i+0)*1 +: 1], awaddr[(4*i+0)*64 +: 64], wvalid[(4*i+0)*1 +: 1], wdata[(4*i+0)*256 +: 256], wstrb[(4*i+0)*32 +: 32], bready[(4*i+0)*1 +: 1]},
-        {arvalid[(4*i+1)*1 +: 1], offsets[(4*i+1)*64 +: 64], arlen[(4*i+1)*8 +: 8], arid[(4*i+1)*3 +: 3], pop[(4*i+1)*1 +: 1], awvalid[(4*i+1)*1 +: 1], awaddr[(4*i+1)*64 +: 64], wvalid[(4*i+1)*1 +: 1], wdata[(4*i+1)*256 +: 256], wstrb[(4*i+1)*32 +: 32], bready[(4*i+1)*1 +: 1]},
-        g2_out, g3_out})
+      .out({ns, p0, p1, requests[i*387 +: 387]})
     );
   end endgenerate
 endmodule

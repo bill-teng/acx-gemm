@@ -19,6 +19,10 @@ DDR_LATENCY = 30
 NAP_LATENCY = (45, 40)
 NAP_READS = 16  # In flight with one ID (UG089 v1.3, p. 43)
 BURST_BEATS = 16
+# A channel moves 32 GB/s to its four NAPs, or 10 beats in 3 cycles of 300 MHz (UG091 v3.2, p. 6).
+CHANNEL_NAPS = 4
+CHANNEL_RATE = 10
+BEAT_COST = 3
 # Address bits 36 to 33 of each GDDR6 channel, from GDDR6_0 to GDDR6_7 (UG091 v3.2, p. 28)
 CHANNELS = (12, 13, 4, 5, 0, 1, 8, 9, 15, 14, 7, 6, 3, 2, 11, 10)
 
@@ -49,6 +53,7 @@ class Memories:
         self.pending = [deque() for _ in range(NAPS + 1)]
         self.sent = set()
         self.reads = [0] * NAPS  # in flight
+        self.credit = [0] * len(CHANNELS)  # of each channel, in thirds of a beat
         # Numbers the reads of each core, to tell which of two beats belongs to the older one.
         self.asked = [0] * CORES
         self.aws, self.wds, self.responses = deque(), deque(), deque()
@@ -75,17 +80,24 @@ class Memories:
         d.dc_bvalid.value = bool(self.responses) and self.responses[0][0] <= cycle
         if self.shared_path:
             self.pick_readers(cycle)
+        self.credit = [min(c, BEAT_COST) + CHANNEL_RATE for c in self.credit]
         data = valid = last = 0
-        for i, queue in enumerate(self.pending):
+        # The NAPs of a channel take turns to go first.
+        for k in range(NAPS + 1):
+            i = k ^ (cycle % CHANNEL_NAPS) if k < NAPS // 4 * 4 else k
+            queue, channel = self.pending[i], i // CHANNEL_NAPS
             if not queue:
                 continue
             word, due = queue[0][:2]
             if i not in self.sent and (
                 (self.shared_path and i < NAPS)
                 or cycle < due
+                or (i < NAPS and self.credit[channel] < BEAT_COST)
                 or rng.random() < RESPONSE_STALL
             ):
                 continue
+            if i < NAPS and i not in self.sent:
+                self.credit[channel] -= BEAT_COST
             self.sent.add(i)
             valid |= 1 << i
             data |= word << (i * 256)

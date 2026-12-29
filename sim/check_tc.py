@@ -206,7 +206,8 @@ async def run(
         for core in range(CORES)
     )
     assert memories.beats == beats, f"{memories.beats} write beats, expected {beats}"
-    assert all(memories.touched)
+    # The readers take turns by 512-byte lines, so a small job may need only one of them.
+    assert all(map(any, zip(memories.touched[::2], memories.touched[1::2])))
     assert memories.early and memories.overlaps
     counts = memories.counts
     assert counts == reads, f"made reads {counts}, expected {reads}"
@@ -261,7 +262,7 @@ async def reset(d):
 
 @cocotb.test()
 async def tc_array(d):
-    """Time a job with three rows and one with a single row."""
+    """Time a job with three rows and two with a single row."""
     await reset(d)
     # An empty queue is an error. So is an address beyond DDR4, which must never wrap
     # into another tensor.
@@ -273,9 +274,13 @@ async def tc_array(d):
         assert d.done.value and d.error.value and not d.dc_arvalid.value
         d.start.value = 0
         await tick(d)
-    # Each core gets three columns, and then four.
-    # Memory always stalls at random here, so the limits leave about 10%.
-    for size, limit in (((3, 3 * CORES, 97), 970), ((1, 4 * CORES, 128), 510)):
+    # Each core gets three columns, then four, and then 16 long ones, where most of the time goes
+    # to the weights. Memory always stalls at random here, so the limits leave about 10%.
+    for size, limit in (
+        ((3, 3 * CORES, 97), 950),
+        ((1, 4 * CORES, 128), 475),
+        ((1, 16 * CORES, 1024), 2230),
+    ):
         check_cycles(await run(d, [size], 815), limit, stalls=False)
 
 
@@ -355,7 +360,7 @@ async def chained_jobs(d):
 
 @cocotb.test()
 async def slow_first_reader(d):
-    """The beats of the second reader wait in its buffer for the first one's."""
+    """Neither reader of a core waits for the other."""
     await reset(d)
     await run(d, [(1, TILE_COLUMNS * CORES, 1024)], 823, latency=(400, 40))
 

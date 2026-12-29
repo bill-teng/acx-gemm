@@ -109,10 +109,14 @@ class Memory:
         return 0, response
 
     def check_tag(self, tag, address):
-        """The low bits of the ID of a read name its operand: a, b, sa or sb."""
+        """The low bit of the ID of a read tells whether it is for B or its scales.
+
+        If it is not, the next one tells whether it is for the scales of A.
+        """
         starts = [start for start, _ in self.regions if start >= OPERANDS]
-        kind = tag & 3
-        assert starts[kind] <= address < [*starts[1:], self.end][kind]
+        kinds = (1, 3) if tag & 1 else (tag & 2,)
+        ends = [*starts[1:], self.end]
+        assert any(starts[kind] <= address < ends[kind] for kind in kinds)
 
     def write(self, address, data, strobe):
         """Store the enabled bytes of one beat. Each byte of C is written once."""
