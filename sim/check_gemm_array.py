@@ -6,7 +6,8 @@ from pathlib import Path
 import cocotb
 import cocotb.clock
 import torch
-from check_gemm import Port, execute, reset, shapes
+from check_gemm import execute, reset, shapes
+from memory import Port
 
 
 @cocotb.test()
