@@ -100,6 +100,10 @@ def test_mac(build):
     run(build, "mac", test_filter=r"\.compare$")
 
 
+def test_mxint8(build):
+    run(build, "mxint8")
+
+
 def test_mac_clocked(build):
     run(build, "mac_clocked", test_filter=r"\.compare_clocked$")
 

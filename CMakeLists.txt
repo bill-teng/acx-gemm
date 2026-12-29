@@ -67,10 +67,15 @@ endfunction()
 compile_mac("${rtl}" mac)
 add_custom_target(mac ALL DEPENDS "${rtl}/mac.sv")
 add_test(NAME arithmetic COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mac.x")
+xls_compile(SOURCE dslx/math/mxint8.x OUTPUT "${rtl}/mxint8.sv" TOP to_int8)
+add_custom_target(mxint8 ALL DEPENDS "${rtl}/mxint8.sv")
+add_test(NAME conversion COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mxint8.x")
 add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
   SOURCES "${rtl}/smoke.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS smoke)
 add_sim(NAME mac TOP mac MODULE check_mac RTL_DIR "${rtl}"
   SOURCES "${rtl}/mac.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS mac)
+add_sim(NAME mxint8 TOP mxint8 MODULE check_mxint8 RTL_DIR "${rtl}"
+  SOURCES "${rtl}/mxint8.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS mxint8)
 dslx(dslx/core/engine.x)
 configure_gemm("${rtl}/gemm.sv")
 add_custom_target(gemm ALL DEPENDS "${rtl}/gemm.sv" mac engine)
