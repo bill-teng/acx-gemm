@@ -95,18 +95,22 @@ def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
 
 
 def written_beats(rows: range, cols: range, first: int, n: int) -> int:
-    """Beats that one engine writes for one tile.
+    """Beats that one engine writes for its rows and columns of a job.
 
     A value of C is in one beat, or in two if it crosses a boundary. With combining, the
-    parts that follow each other in one beat are written together.
+    parts that follow each other in one beat of a tile are written together.
     """
-    beats = []
-    for row in rows:
-        for col in cols:
-            byte = FP24_BYTES * (first + row * n + col)
-            last = byte + FP24_BYTES - 1
-            beats += sorted({byte // BEAT_BYTES, last // BEAT_BYTES})
-    return len(list(groupby(beats))) if COMBINE_WRITES else len(beats)
+    total = 0
+    for top in range(0, len(rows), TILE_ROWS):
+        for left in range(0, len(cols), TILE_COLUMNS):
+            beats = []
+            for row in rows[top:][:TILE_ROWS]:
+                for col in cols[left:][:TILE_COLUMNS]:
+                    byte = FP24_BYTES * (first + row * n + col)
+                    last = byte + FP24_BYTES - 1
+                    beats += sorted({byte // BEAT_BYTES, last // BEAT_BYTES})
+            total += len(list(groupby(beats))) if COMBINE_WRITES else len(beats)
+    return total
 
 
 def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, int]:
@@ -120,12 +124,7 @@ def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, 
     weights = len(cols) * -(-len(rows) // TILE_ROWS)
     acts = len(rows) * -(-len(cols) // TILE_COLUMNS)
     reads = vector_beats * (weights + acts)
-    writes = sum(
-        written_beats(rows[top:][:TILE_ROWS], cols[left:][:TILE_COLUMNS], first, n)
-        for top in range(0, len(rows), TILE_ROWS)
-        for left in range(0, len(cols), TILE_COLUMNS)
-    )
-    return reads * BEAT_BYTES, writes * BEAT_BYTES
+    return reads * BEAT_BYTES, written_beats(rows, cols, first, n) * BEAT_BYTES
 
 
 def check_cycles(cycles: int, limit: int | None, stalls: bool) -> None:
