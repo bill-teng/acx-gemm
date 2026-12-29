@@ -1,6 +1,8 @@
 @GEMM_DEFINES@module gemm #(
     parameter [31:0] INDEX = 0,
-    parameter [31:0] ENGINES = 1
+    parameter [31:0] ENGINES = 1,
+    parameter [31:0] TILE_ROWS = @TILE_ROWS@,
+    parameter [31:0] BANKS = @BUFFER_BANKS@
 )(
     input wire clk,
 `ifdef GEMM_CLOCKED
@@ -20,7 +22,7 @@
     input wire wready,
     input wire bvalid,
     input wire [1:0] bresp,
-    input wire rid,
+    input wire [2:0] rid,
     input wire bid,
     output wire ready,
     // done depends only on state. Verilator treats the engine's whole output as one signal,
@@ -29,6 +31,9 @@
     output wire done,
     /* verilator lint_on UNOPTFLAT */
     output wire error,
+    // Tells the TC array which reads are shared. Leave these open elsewhere.
+    output wire [5:0] sharers,
+    output wire absent,
     output wire arvalid,
     output wire [63:0] araddr,
     output wire [7:0] arlen,
@@ -45,7 +50,7 @@
     output wire [1:0] awburst,
     output wire [7:0] awlen,
     output wire wlast,
-    output wire arid,
+    output wire [2:0] arid,
     output wire awid,
     output wire arlock,
     output wire awlock,
@@ -58,14 +63,59 @@
 );
   reg [4095:0] state;
   wire [4095:0] next_state;
-  wire [23:0] result;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
+
+  // Weights, activations and partial sums each have one or two banks. With two, the engine fills
+  // one while the MAC uses the other.
+  wire fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank;
+  wire [3:0] fill_column;
+  wire [4:0] fill_block;
+  wire issue, from_zero, weight_bank, act_bank;
+  wire [4:0] block;
+  wire [10:0] place, result_place, word_place;
+  wire result_valid;
+  wire [23:0] result;
+  reg [255:0] weights [0:BANKS*512-1];
+  reg [255:0] weight_scales [0:BANKS*16-1];
+  reg [255:0] acts [0:BANKS*32-1];
+  reg [255:0] act_scales [0:BANKS-1];
+  reg [23:0] sums0 [0:TILE_ROWS*16-1];
+  reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*16 : 1)-1];
+  reg [255:0] a, b, a_scales, b_scales;
+  reg [23:0] sum0, sum1;
+  reg [4:0] mac_block;
+  reg mac_bank, mac_from_zero, word_bank;
+  // The top bits of an address are always zero if its buffer is smaller.
+  /* verilator lint_off WIDTHTRUNC */
+  always @(posedge clk) begin
+    if (fill_weights) weights[{fill_bank, fill_column, fill_block}] <= rdata;
+    if (fill_weight_scales) weight_scales[{fill_bank, fill_column}] <= rdata;
+    if (fill_acts) acts[{fill_bank, fill_block}] <= rdata;
+    if (fill_act_scales) act_scales[fill_bank] <= rdata;
+    if (result_valid && !result_place[10]) sums0[result_place[9:0]] <= result;
+    if (result_valid && result_place[10]) sums1[result_place[9:0]] <= result;
+    b <= weights[{weight_bank, place[3:0], block}];
+    b_scales <= weight_scales[{weight_bank, place[3:0]}];
+    a <= acts[{act_bank, block}];
+    a_scales <= act_scales[act_bank];
+    sum0 <= sums0[issue && !place[10] ? place[9:0] : word_place[9:0]];
+    sum1 <= sums1[issue && place[10] ? place[9:0] : word_place[9:0]];
+    mac_block <= block;
+    mac_bank <= place[10];
+    mac_from_zero <= from_zero;
+    word_bank <= word_place[10];
+  end
+  /* verilator lint_on WIDTHTRUNC */
+  wire [7:0] sa = a_scales[8*mac_block +: 8];
+  wire [7:0] sb = b_scales[8*mac_block +: 8];
+  wire [23:0] acc = mac_from_zero ? 24'b0 : mac_bank ? sum1 : sum0;
+  wire [23:0] word = word_bank ? sum1 : sum0;
 `ifdef GEMM_CLOCKED
-  wire valid, launch;
+  // The operands change on the same edge as req_toggle, at most once per clk.
   reg req_toggle;
   always @(posedge clk) begin
     if (rst) req_toggle <= 1'b0;
-    else if (launch) req_toggle <= ~req_toggle;
+    else if (issue) req_toggle <= ~req_toggle;
   end
   reg req_mlp_d1, req_mlp_d2;
   always @(posedge mlp_clk) begin
@@ -81,55 +131,49 @@
   wire mac_out_valid;
   wire [23:0] mac_out;
   mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
-    .a(state[4095:3840]), .b(state[3839:3584]), .sa(state[3583:3576]), .sb(state[3575:3568]),
-    .acc(state[3567:3544]), .out(mac_out));
-  reg resp_toggle;
-  reg [23:0] resp_data;
+    .a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(mac_out));
+  // Results can come on consecutive mlp_clk cycles, faster than clk takes them, so they queue. The
+  // engine has at most 16 MACs in flight, so the queue never overflows.
+  reg [23:0] results [0:15];
+  reg [4:0] written, written_clk, taken;
   always @(posedge mlp_clk) begin
-    if (rst) begin
-      resp_toggle <= 1'b0;
-      resp_data <= 24'b0;
-    end else if (mac_out_valid) begin
-      resp_toggle <= ~resp_toggle;
-      resp_data <= mac_out;
+    if (rst) written <= 5'b0;
+    else if (mac_out_valid) begin
+      results[written[3:0]] <= mac_out;
+      written <= written + 5'd1;
     end
   end
-  reg resp_clk_d1, resp_clk_d2;
-  reg [23:0] resp_data_clk;
   always @(posedge clk) begin
     if (rst) begin
-      resp_clk_d1 <= 1'b0;
-      resp_clk_d2 <= 1'b0;
-      resp_data_clk <= 24'b0;
+      written_clk <= 5'b0;
+      taken <= 5'b0;
     end else begin
-      resp_clk_d1 <= resp_toggle;
-      resp_clk_d2 <= resp_clk_d1;
-      resp_data_clk <= resp_data;
+      written_clk <= written;
+      if (result_valid) taken <= taken + 5'd1;
     end
   end
-  assign valid = resp_clk_d1 ^ resp_clk_d2;
-  assign result = resp_data_clk;
+  assign result_valid = written_clk != taken;
+  assign result = results[taken[3:0]];
 `else
-  mac arithmetic(.a(state[4095:3840]), .b(state[3839:3584]),
-    .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]), .out(result));
+  reg issued;
+  always @(posedge clk) issued <= issue && !rst;
+  assign result_valid = issued;
+  mac arithmetic(.a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(result));
 `endif
-  engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
-    .result(result),
-`ifdef GEMM_CLOCKED
-    .result_valid(valid),
-`endif
-    .out({next_state, {ready, done, error}, {arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}
-`ifdef GEMM_CLOCKED
-      , launch
-`endif
-    }));
+  engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}),
+    .settings({TILE_ROWS, BANKS}), .all_done(all_done),
+    .bus({arready, rvalid, rdata, rresp, rlast, rid, awready, wready, bvalid, bresp}),
+    .result_valid(result_valid), .word(word),
+    .out({next_state, {ready, done, error, sharers, absent},
+      {arvalid, araddr, arlen, arid, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready},
+      {fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank, fill_column, fill_block,
+       issue, from_zero, weight_bank, act_bank, block, place, result_place, word_place}}));
   assign arsize = 3'd5;
   assign awsize = 3'd5;
   assign arburst = 2'd1;
   assign awburst = 2'd1;
   assign awlen = 8'd0;
   assign wlast = 1'd1;
-  assign arid = 1'd0;
   assign awid = 1'd0;
   assign arlock = 1'd0;
   assign awlock = 1'd0;

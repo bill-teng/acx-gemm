@@ -4,7 +4,6 @@ Each target has a manifest in build/sim/<name>.json. Nothing here compiles HDL.
 """
 
 import json
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,62 +11,53 @@ from pathlib import Path
 import pytest
 from cocotb_tools.runner import get_runner
 
-ROOT = Path(__file__).resolve().parents[1]
-BUILD = Path(os.environ.get("BUILD_DIR", ROOT / "build")).resolve()
+# The settings that the cycle limits were measured with
+DEFAULTS = {"num_tc": 32, "tile_rows": 64, "buffer_banks": 2, "mac_stages": 2}
 
 
-def manifest(name: str) -> dict:
-    path = BUILD / "sim" / f"{name}.json"
-    assert path.is_file(), f"Missing {path}; run cmake --build first"
-    return json.loads(path.read_text())
+def settings(build: Path) -> dict[str, int]:
+    return json.loads((build / "settings.json").read_text())
 
 
 def run(
+    build: Path,
     name: str,
-    testcase: str | None = None,
     plusargs: Sequence[str] = (),
-    **extra_env: str,
+    test_filter: str | None = None,
 ) -> None:
-    target = manifest(name)
+    path = build / "sim" / f"{name}.json"
+    assert path.is_file(), f"Missing {path}; run cmake --build first"
+    target = json.loads(path.read_text())
     results = Path(target["results"])
     results.unlink(missing_ok=True)
     # Verilator calls every trace dump.vcd, so name each one after its simulation.
     trace = ["--trace-file", f"{name}.vcd"] if target["sim"] == "verilator" else []
     # cocotb gives the simulator's own Python this path, whatever PYTHONPATH says.
-    sys.path.insert(0, str(BUILD / "host"))
+    sys.path.insert(0, str(build / "host"))
     get_runner(target["sim"]).test(
         test_module=target["module"],
         hdl_toplevel=target["top"],
         hdl_toplevel_lang="verilog",
         build_dir=target["build_dir"],
         test_dir=target["rtl_dir"],
-        testcase=testcase,
         test_args=trace,
-        plusargs=plusargs,
+        plusargs=[*(f"+{k}={v}" for k, v in settings(build).items()), *plusargs],
         waves=target["waves"],
         results_xml=str(results),
-        extra_env={
-            **target["env"],
-            "SIM_TOP": target["top"],
-            "REPORT": str(Path(target["rtl_dir"]) / "performance.json"),
-            **extra_env,
-        },
+        test_filter=test_filter,
     )
 
 
-def test_smoke():
-    run("smoke")
+def cycle_limits(
+    build: Path, names: Sequence[str] = ("tile_rows", "buffer_banks", "mac_stages")
+) -> list[str]:
+    """Turn on the cycle limits if these settings have their default values."""
+    values = settings(build)
+    same = all(values[name] == DEFAULTS[name] for name in names)
+    return ["+cycle_limits"] if same else []
 
 
-def test_mac():
-    run("mac", testcase="compare")
-
-
-def test_mac_clocked():
-    run("mac_clocked", testcase="compare_clocked")
-
-
-def test_primitives():
+def test_primitives(build):
     """The clocked MAC instantiates the MLP72 macros and multiplies nowhere else."""
 
     def nodes(node):
@@ -77,7 +67,7 @@ def test_primitives():
                 for child in children:
                     yield from nodes(child)
 
-    netlist = json.loads((BUILD / "clocked" / "mac.json").read_text())
+    netlist = json.loads((build / "clocked" / "mac.json").read_text())
     modules = {module["addr"]: module for module in netlist["modulesp"]}
     top = next(m for m in modules.values() if m["origName"] == "mac")
     macros = []
@@ -102,15 +92,39 @@ def test_primitives():
             ]
 
 
-def test_gemm(operator):
-    run("gemm", plusargs=operator)
+def test_smoke(build):
+    run(build, "smoke")
 
 
-def test_clocked(operator):
-    run("clocked", plusargs=operator)
+def test_mac(build):
+    run(build, "mac", test_filter=r"\.compare$")
 
 
-def test_vendor(operator):
-    if not (BUILD / "sim" / "vendor.json").is_file():
+def test_mac_clocked(build):
+    run(build, "mac_clocked", test_filter=r"\.compare_clocked$")
+
+
+def test_gemm(build, operator):
+    run(build, "gemm", plusargs=operator)
+
+
+def test_gemm_array(build):
+    run(build, "gemm_array", plusargs=cycle_limits(build))
+
+
+def test_clocked(build, operator):
+    run(build, "clocked", plusargs=[*operator, *cycle_limits(build)])
+
+
+def test_uneven_mac(build):
+    run(build, "uneven_mac", test_filter="full_matrix/case=(tail|state_read_prefill)/")
+
+
+def test_tc(build):
+    run(build, f"tc{settings(build)['num_tc']}", plusargs=cycle_limits(build, DEFAULTS))
+
+
+def test_vendor(build, operator):
+    if not (build / "sim" / "vendor.json").is_file():
         pytest.skip("vendor MAC not configured")
-    run("vendor", plusargs=operator)
+    run(build, "vendor", plusargs=operator)

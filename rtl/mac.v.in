@@ -3,7 +3,7 @@
 
 // The MAC of the README's arithmetic contract. Four ACX_INT_MULT_ADD macros compute the dot
 // products, the XLS module mac_fabric scales their sum, and one ACX_FP_ADD accumulates.
-module mac (
+module @MAC_MODULE@ (
 `ifdef MAC_CLOCKED
     input wire clk,
     input wire rst,
