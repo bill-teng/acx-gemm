@@ -37,14 +37,14 @@ class Memories:
     `ddr` lists the name, address and bytes of each buffer in DDR4. `gddr` does so for the
     columns of each core in GDDR6. With `shared_path`, the two readers of a core return their
     beats on one path. `latency` is that of the first and the second reader of a core. Writes
-    to DDR4 are answered after `write_latency` cycles.
+    to DDR4 are answered after `write_latency` cycles, which a test can change.
     """
 
-    def __init__(self, d, rng, ddr, gddr, shared_path, latency, write_latency):
+    def __init__(self, d, rng, ddr, gddr, shared_path, latency):
         self.d, self.rng = d, rng
         self.ddr, self.gddr = ddr, gddr
         self.shared_path, self.latency = shared_path, latency
-        self.write_latency = write_latency
+        self.write_latency = DDR_LATENCY
         # Beats due on every NAP, and then on DDR4. Each finishes in order.
         self.pending = [deque() for _ in range(NAPS + 1)]
         self.sent = set()

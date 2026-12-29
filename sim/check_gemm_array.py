@@ -2,8 +2,9 @@
 
 import cocotb
 import cocotb.clock
+from c_layout import MXINT8
 from check_gemm import check_cycles, execute, reset, shapes
-from memory import MXINT8, Port
+from memory import Port
 
 # Cycles without stalls until the slowest of four ports finishes, by decode mode.
 PORTS = 4

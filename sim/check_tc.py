@@ -5,24 +5,21 @@ import random
 import acx
 import cocotb
 import torch
+from c_layout import FP24, FP24_BYTES, MXINT8, UNIT_BITS, c_image, share, write_beats
 from check_gemm import (
     SEGMENT_BLOCKS,
     TILE_COLUMNS,
     TILE_ROWS,
-    UNIT_BITS,
     check_cycles,
     expected,
     inputs,
-    share,
-    write_beats,
 )
-from memory import FP24, MXINT8, c_image, tick
+from memory import tick
 from tc_memory import (
     BURST_BEATS,
     CHANNELS,
     CORES,
     DC_BYTES,
-    DDR_LATENCY,
     NAP_LATENCY,
     NAPS,
     Memories,
@@ -138,7 +135,10 @@ def share_bytes(m, n, output, core):
     rows, cols = share(m, n, core, CORES, UNIT_BITS[output])
     if output == FP24:
         return [
-            3 * (row * n + col) + i for row in rows for col in cols for i in range(3)
+            FP24_BYTES * (row * n + col) + i
+            for row in rows
+            for col in cols
+            for i in range(FP24_BYTES)
         ]
     blocks = -(-n // 32)
     scale_stride = -(-blocks // 32) * 32
@@ -193,10 +193,9 @@ async def run(
     assert d.ready.value
     await tick(d)
     d.start.value = 0
-    write_latency = SLOW_RESPONSE if chain else DDR_LATENCY
-    memories = Memories(
-        d, random.Random(seed), ddr, gddr, shared_path, latency, write_latency
-    )
+    memories = Memories(d, random.Random(seed), ddr, gddr, shared_path, latency)
+    if chain:
+        memories.write_latency = SLOW_RESPONSE
     cycles = await memories.serve(failed)
     check_c(memories.written, results, set(range(CORES)) - set(failed))
     if failed:

@@ -2,10 +2,7 @@
 
 from collections import defaultdict, deque
 
-import torch
 from cocotb.triggers import FallingEdge, Timer
-
-from reference import fp24_to_float, quantize
 
 AXI_SIZE = 5
 BEAT_BYTES = 1 << AXI_SIZE
@@ -14,28 +11,6 @@ DESCRIPTOR_BYTES = 64
 QUEUE = 64
 OPERANDS = 4064
 STALL_PROBABILITY = 0.35
-# Formats of C
-FP24, MXINT8 = 0, 1
-
-
-def c_image(words, m, n, output):
-    """Return the bytes of C from c_base, and a 1 for each byte that must be written.
-
-    `words` are the FP24 values of an M x N C, and `output` is the format of the job. MXINT8
-    lays out C as A is laid out, with K = N. The padding of a row's last block is written,
-    and the bytes behind its scales are not.
-    """
-    if output == FP24:
-        data = b"".join(word.to_bytes(3, "little") for word in words)
-        return data, bytes([1]) * len(data)
-    values = torch.tensor(words, dtype=torch.int32).reshape(m, n)
-    elements, scales = quantize(fp24_to_float(values))
-    blocks = scales.size(-1)
-    pad = -blocks % 32
-    data = elements.numpy().tobytes()
-    data_scales = torch.nn.functional.pad(scales, (0, pad)).numpy().tobytes()
-    mask = bytes([1]) * len(data) + (bytes([1]) * blocks + bytes(pad)) * m
-    return data + data_scales, mask
 
 
 async def tick(d):

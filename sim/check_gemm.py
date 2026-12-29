@@ -6,14 +6,20 @@ import acx
 import cocotb
 import cocotb.triggers
 import torch
+from c_layout import (
+    FP24,
+    FP24_BYTES,
+    MXINT8,
+    UNIT_BITS,
+    c_image,
+    share,
+    write_beats,
+)
 from memory import (
     BEAT_BYTES,
     DESCRIPTOR_BYTES,
-    FP24,
-    MXINT8,
     QUEUE,
     Memory,
-    c_image,
     serve,
     tick,
 )
@@ -23,13 +29,10 @@ from reference import gemm, quantize
 # With stalls, the memory picks an ID at random for every beat. So the weights that the MAC needs
 # share the port with those of the next bank.
 STALL_SLOWDOWN = 1.8
-FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
 TILE_COLUMNS = 32
 SEGMENT_BLOCKS = 32
-# The log2 of the columns of C that one engine takes together
-UNIT_BITS = {FP24: 0, MXINT8: 5}
 SLOW_MEMORY = 60
 # One column to more than a beat of scales in a row, and more than a tile each way
 MXINT8_SIZES = (
@@ -100,30 +103,6 @@ def shapes(m: int) -> dict[str, tuple[int, int, int]]:
         "visual.scores": (1024, 1024, 64),
         "visual.values": (1024, 64, 1024),
     }
-
-
-def share(
-    m: int, n: int, engine: int, engines: int, unit_bits: int
-) -> tuple[range, range]:
-    """Rows and columns of C that one engine of an array computes."""
-    # Neighbouring units of 2**unit_bits columns. The first engines have one more if need be.
-    least, more = divmod(-(-n >> unit_bits), engines)
-    first = engine * least + min(engine, more)
-    last = first + least + (engine < more)
-    return range(m), range(min(first << unit_bits, n), min(last << unit_bits, n))
-
-
-def write_beats(rows: range, cols: range, n: int, output: int) -> int:
-    """Write beats of the engine that computes these rows and columns of a job's C."""
-    if output == MXINT8:
-        # The 32 bytes of each block, and then its scale
-        return 2 * len(rows) * -(-len(cols) // 32)
-    # A value that crosses a beat boundary needs a second write. C starts on a boundary.
-    return sum(
-        1 + (FP24_BYTES * (row * n + col) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
-        for row in rows
-        for col in cols
-    )
 
 
 def traffic(rows: range, cols: range, n: int, k: int, output: int) -> tuple[int, int]:
