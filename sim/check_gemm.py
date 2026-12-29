@@ -542,7 +542,8 @@ async def full_matrix(d, case, stalls):
     check_cycles(result["cycles"], limit, stalls)
 
 
-@cocotb.test(skip=OP_SELECTED or BUFFER_BANKS == 1)
+# With one row per tile, the reads take longer than the MACs, so buffering cannot hide latency.
+@cocotb.test(skip=OP_SELECTED or BUFFER_BANKS == 1 or TILE_ROWS == 1)
 async def slow_memory(d):
     """Double buffering hides the latency of the memory once the buffers are full."""
     await reset(d)
