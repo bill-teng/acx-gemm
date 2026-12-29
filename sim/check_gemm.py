@@ -270,8 +270,7 @@ async def reset(d, aligned=True):
         getattr(d, pin).value = 0
     # Dual-clock 2:1 ratio: clk at 300 MHz (3332 ps), mlp_clk at 600 MHz (1666 ps).
     Clock(d.clk, 3332, unit="ps").start(start_high=False)
-    if hasattr(d, "mlp_clk"):
-        Clock(d.mlp_clk, 1666, unit="ps").start(start_high=aligned)
+    Clock(d.mlp_clk, 1666, unit="ps").start(start_high=aligned)
     if hasattr(d, "all_done"):
         d.all_done.value = 1
     d.rst.value = 1

@@ -39,12 +39,6 @@ add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
   SOURCES "${rtl}/smoke.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS smoke)
 add_sim(NAME mac TOP mac MODULE check_mac RTL_DIR "${rtl}"
   SOURCES "${rtl}/mac.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS mac)
-dslx(dslx/core/engine.x)
-configure_gemm("${rtl}/gemm.sv")
-add_custom_target(gemm ALL DEPENDS "${rtl}/gemm.sv" mac engine)
-add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
-  SOURCES "${rtl}/gemm.sv" "${rtl}/engine.sv" "${rtl}/mac.sv" VERILATOR_ARGS -Wno-fatal
-  TARGET_DEPENDS gemm)
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
   -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 add_test(NAME controller COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
@@ -60,9 +54,9 @@ set(VENDOR_MAC "" CACHE FILEPATH "Optional self-contained clocked vendor MAC Ver
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
 set(clocked_rtl "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv")
 
-xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
+xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv")
 xls_compile(SOURCE dslx/math/mac.x OUTPUT "${clocked}/mac.sv" PIPELINE_STAGES ${MAC_STAGES})
-configure_gemm("${clocked}/gemm.sv" CLOCKED)
+configure_gemm("${clocked}/gemm.sv")
 add_custom_target(pipeline DEPENDS ${clocked_rtl})
 
 function(export_array name dir template)
@@ -91,7 +85,7 @@ export_array(handoff "${export_dir}" array
 add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
   SOURCES "${export_dir}/array.sv" ${clocked_rtl}
   VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS handoff pipeline)
-add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
+add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
   SOURCES ${clocked_rtl} VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline)
 if(VENDOR_MAC)
   add_sim(NAME vendor TOP gemm MODULE check_gemm RTL_DIR "${CMAKE_BINARY_DIR}/vendor"
@@ -110,7 +104,7 @@ set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
-configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
+configure_gemm("${tc_dir}/gemm.sv" TC)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
 export_array(tc${NUM_TC} "${tc_dir}" tc_array
   RTL ${tc_rtl} COPY "${clocked}/mac.sv"

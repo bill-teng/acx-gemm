@@ -106,7 +106,7 @@ GDDR6 holds only the B weight bytes. Everything else is in DDR4.
 
 [The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC pair arbitrates its DDR4 requests onto one internal client. [The DDR4 arbiter](dslx/core/ddr4_arbiter.x) rotates among 16 internal clients and aligns accesses to 64-byte lines. It serves a pair of adjacent halves from one line when possible. One transaction is outstanding on the shared DDR4 interface. Repeated activation and scale reads can limit throughput. There is no cross-TC broadcast cache.
 
-Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
+Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. Every `gemm` has two clocks, and `mlp_clk` always runs at twice the rate of `clk`. `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 
@@ -140,7 +140,7 @@ ctest --test-dir build --output-on-failure
 
 [pyproject.toml](pyproject.toml) pins the tested versions. Linux may pull extra PyTorch dependencies. The first configure uses [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) to download SHA256-pinned [XLS tool binaries](https://github.com/xlsynth/xlsynth/releases/tag/v0.67.0) on macOS arm64 or Linux x86-64. The project does not require a Bazel source build.
 
-The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the clocked array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [mac.x](dslx/math/mac.x) and [engine.x](dslx/core/engine.x).
+The build emits SystemVerilog in `build/rtl` and `build/clocked`. The generated files in `build/handoff` include the four-port array and the [ACE/Synplify scripts](fpga/vp815/README.md). The Python generators only wire ports, state registers and instances. Arithmetic and the AXI state machine live in [mac.x](dslx/math/mac.x) and [engine.x](dslx/core/engine.x).
 
 ## Arithmetic contract
 
@@ -175,12 +175,12 @@ Pad the final K block with zeros and allocate through the last aligned output be
 The CPU GEMM cases are in [tests/test_reference.py](tests/test_reference.py). The default suite compares full matrices on selected operators, then exercises the first tile at full K for every named descriptor in both modes. Each case starts from reset, and a separate test runs requests back to back without one. Repeated layers share descriptors. Attention examples are representative. A live model graph has not been traced.
 
 ```sh
-python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 8
+python -m pytest sim/test_sim.py::test_gemm --op indexer.weights_proj --rows 8
 ```
 
 After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the single engine, the four-port array and TC32 with the default `MAC_STAGES`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
 
 The port simulation gives each port its own memory bank. The ports divide each job themselves and write one shared C, which is checked in full. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 

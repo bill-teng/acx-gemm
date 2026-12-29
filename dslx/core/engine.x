@@ -369,13 +369,6 @@ fn step<TC: bool>(
 
 pub fn engine(
     state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
-) -> (State, Status, MasterOut) {
-    let (ns, status, bus_out, _, _) = step<false>(state, cmd, slot, all_done, bus, result, true);
-    (ns, status, bus_out)
-}
-
-pub fn scheduled(
-    state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result: u24,
     result_valid: bool,
 ) -> (State, Status, MasterOut, bool) {
     let (ns, status, bus_out, launch, _) =
@@ -393,11 +386,11 @@ pub fn tc_engine(
 #[test]
 fn test_error_waits_for_pending_mac() {
     let busy = State { phase: ERROR, pending: true, ..zero!<State>() };
-    let (waiting, status, _, _) = scheduled(busy, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0, false);
+    let (waiting, status, _, _) = engine(busy, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0, false);
     assert_eq((waiting.phase, waiting.pending), (ERROR, true));
     assert_eq((status.ready, status.done, status.error), (false, false, false));
 
-    let (idle, status, _, _) = scheduled(waiting, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0x3f8000, true);
+    let (idle, status, _, _) = engine(waiting, zero!<Command>(), ALONE, true, zero!<MasterIn>(), u24:0x3f8000, true);
     assert_eq(idle, zero!<State>());
     assert_eq((status.ready, status.done, status.error), (false, true, true));
 }
@@ -469,7 +462,7 @@ fn test_rejects_bad_queues() {
     assert_eq(start(u64:1 << u32:40, u32:1).phase, ERROR);
     // Only TC engines limit the address.
     let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
-    let (s, _, _, _) = scheduled(zero!<State>(), cmd, ALONE, true, zero!<MasterIn>(), u24:0, false);
+    let (s, _, _, _) = engine(zero!<State>(), cmd, ALONE, true, zero!<MasterIn>(), u24:0, false);
     assert_eq(s.phase, FETCH);
 }
 
@@ -570,9 +563,9 @@ fn test_result_waits_for_every_engine() {
         let ended = State { phase, ..zero!<State>() };
         let pins = zero!<Command>();
         let (s, status, _, _) =
-            scheduled(ended, pins, ALONE, false, zero!<MasterIn>(), u24:0, false);
+            engine(ended, pins, ALONE, false, zero!<MasterIn>(), u24:0, false);
         assert_eq((s, status.ready, status.done, status.error), (ended, false, true, phase == ERROR));
-        let (s, _, _, _) = scheduled(ended, pins, ALONE, true, zero!<MasterIn>(), u24:0, false);
+        let (s, _, _, _) = engine(ended, pins, ALONE, true, zero!<MasterIn>(), u24:0, false);
         assert_eq(s, zero!<State>());
     }(())
 }

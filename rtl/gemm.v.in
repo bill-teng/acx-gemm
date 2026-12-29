@@ -3,9 +3,8 @@
     parameter [31:0] ENGINES = 1
 )(
     input wire clk,
-`ifdef GEMM_CLOCKED
+    // Always runs at twice the rate of clk.
     input wire mlp_clk,
-`endif
     input wire rst,
     input wire start,
     input wire [63:0] queue_base,
@@ -62,7 +61,6 @@
   reg [4095:0] state;
   wire [4095:0] next_state;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
-`ifdef GEMM_CLOCKED
   wire valid, launch;
   reg req_toggle;
   reg req_mlp_d1, req_mlp_d2;
@@ -89,21 +87,11 @@
   assign valid = resp_clk_d1 ^ resp_clk_d2;
   mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
     .out(mac_out),
-`else
-  wire [23:0] result;
-  mac arithmetic(.out(result),
-`endif
     .a(state[4095:3840]), .b(state[3839:3584]),
     .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]));
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
-    .result(result),
-`ifdef GEMM_CLOCKED
-    .result_valid(valid),
-`endif
-    .out({next_state, {ready, done, error}, {arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}
-`ifdef GEMM_CLOCKED
-      , launch
-`endif
+    .result(result), .result_valid(valid),
+    .out({next_state, {ready, done, error}, {arvalid, araddr, arlen, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready}, launch
 `ifdef GEMM_TC
       , weight
 `endif

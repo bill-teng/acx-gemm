@@ -52,16 +52,12 @@ def test_mac(build):
     run(build, "mac")
 
 
-def test_gemm(build, operator):
-    run(build, "gemm", plusargs=operator)
-
-
 def test_gemm_array(build):
     run(build, "gemm_array", plusargs=cycle_limits(build))
 
 
-def test_clocked(build, operator):
-    run(build, "clocked", plusargs=[*operator, *cycle_limits(build)])
+def test_gemm(build, operator):
+    run(build, "gemm", plusargs=[*operator, *cycle_limits(build)])
 
 
 def test_tc(build):
