@@ -11,8 +11,12 @@ from pathlib import Path
 import pytest
 from cocotb_tools.runner import get_runner
 
-DEFAULT_MAC_STAGES = "4"
-DEFAULT_NUM_TC = "32"
+# The settings that the cycle limits were measured with
+DEFAULTS = {"num_tc": 32, "tile_rows": 64, "buffer_banks": 2, "mac_stages": 4}
+
+
+def settings(build: Path) -> dict[str, int]:
+    return json.loads((build / "settings.json").read_text())
 
 
 def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
@@ -32,16 +36,19 @@ def run(build: Path, name: str, plusargs: Sequence[str] = ()) -> None:
         build_dir=target["build_dir"],
         test_dir=target["rtl_dir"],
         test_args=trace,
-        plusargs=plusargs,
+        plusargs=[*(f"+{k}={v}" for k, v in settings(build).items()), *plusargs],
         waves=target["waves"],
         results_xml=str(results),
     )
 
 
-def cycle_limits(build: Path) -> list[str]:
-    """Turn on the cycle limits, which were measured with the default MAC depth."""
-    stages = (build / "clocked" / "mac.stages").read_text().strip()
-    return ["+cycle_limits"] if stages == DEFAULT_MAC_STAGES else []
+def cycle_limits(
+    build: Path, names: Sequence[str] = ("tile_rows", "buffer_banks", "mac_stages")
+) -> list[str]:
+    """Turn on the cycle limits if these settings have their default values."""
+    values = settings(build)
+    same = all(values[name] == DEFAULTS[name] for name in names)
+    return ["+cycle_limits"] if same else []
 
 
 def test_smoke(build):
@@ -65,9 +72,7 @@ def test_clocked(build, operator):
 
 
 def test_tc(build):
-    num_tc = (build / "num_tc.txt").read_text().strip()
-    limits = cycle_limits(build) if num_tc == DEFAULT_NUM_TC else []
-    run(build, f"tc{num_tc}", plusargs=[f"+num_tc={num_tc}", *limits])
+    run(build, f"tc{settings(build)['num_tc']}", plusargs=cycle_limits(build, DEFAULTS))
 
 
 def test_vendor(build, operator):

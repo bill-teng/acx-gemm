@@ -2,17 +2,17 @@ import axi;
 
 type MasterIn = axi::MasterIn;
 type MasterOut = axi::MasterOut;
+type Sharing = axi::Sharing;
 type Beat = uN[256];
 
-// The engine computes C in tiles of up to 64 rows and 16 columns, and each tile in segments of
+// The engine computes C in tiles of up to `tile_rows` rows and 16 columns, and each tile in segments of
 // up to 32 blocks of K. For each segment it buffers the weights of every column once, then
 // streams the rows of A past them. Every beat of A meets every column before the next one, so
 // the sums of a tile take turns in the MAC. They wait in a buffer between segments.
 //
-// Weights, activations and sums each have two banks. The MAC uses one bank while the next one
-// fills, or while the sums of the last tile are written to C.
-const LAST_COLUMN = u6:15;
-const LAST_ROW = u6:63;
+// Weights, activations and sums each have one or two banks. With two, the MAC uses one bank while
+// the next one fills, or while the sums of the last tile are written to C.
+const TILE_COLUMNS = u32:16;
 
 // Runs `count` descriptors, which lie next to each other from the address `queue_base`.
 pub struct Command {
@@ -27,10 +27,17 @@ pub struct Slot {
     engines: u32,
 }
 
+// Sizes of the buffers in gemm.v. Tied to build-time constants.
+pub struct Settings {
+    tile_rows: u32,  // Rows of A that use the weights before they are replaced, up to 64
+    banks: u32,  // 1 or 2
+}
+
 pub struct Status {
     ready: bool,
     done: bool,
     error: bool,
+    sharing: Sharing,
 }
 
 // Where a sum is in the buffer of partial sums.
@@ -114,6 +121,7 @@ struct Read {
     addr: u64,
     two_beats: bool,
     id: u3,
+    sharers: u6,
 }
 
 // One bank of partial sums, from the last MAC of its tile until every sum is in C.
@@ -146,14 +154,16 @@ pub struct State {
     word: Place, has_word: bool, split: bool, aw_done: bool, w_done: bool,
     c_tile: u64, c_row: u64, c_word: u64,
     responses: u6,
-    pad: uN[1478],
+    pad: uN[1472],
 }
 
 // Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
-fn fetch<TC: bool>(queue_base: u64, count: u32) -> State {
+fn fetch<TC: bool>(queue_base: u64, count: u32, slot: Slot) -> State {
     let dc_ok = !TC || ((queue_base >> u32:40) == u64:0);
     if (count != u32:0) && ((queue_base as u6) == u6:0) && dc_ok {
-        let read = Read { valid: true, addr: queue_base, two_beats: true, id: u3:0 };
+        let read = Read {
+            valid: true, addr: queue_base, two_beats: true, id: u3:0, sharers: slot.engines as u6
+        };
         State { phase: LOAD, read, reads: u10:1, queue_base, count, ..zero!<State>() }
     } else {
         State { phase: ERROR, ..zero!<State>() }
@@ -161,9 +171,9 @@ fn fetch<TC: bool>(queue_base: u64, count: u32) -> State {
 }
 
 // Moves on to the next descriptor, if there is one.
-fn finish_job<TC: bool>(s: State) -> State {
+fn finish_job<TC: bool>(s: State, slot: Slot) -> State {
     if s.count > u32:1 {
-        fetch<TC>(s.queue_base + DESCRIPTOR_BYTES, s.count - u32:1)
+        fetch<TC>(s.queue_base + DESCRIPTOR_BYTES, s.count - u32:1, slot)
     } else {
         State { phase: DONE, ..zero!<State>() }
     }
@@ -191,6 +201,7 @@ fn axis(base: u64, scale_base: u64, size: u32, blocks: u32, shared: bool, slot: 
 
 fn is_odd(addr: u64) -> u1 { (addr >> u32:5) as u1 }
 fn has_next(v: Vector, step: Vector) -> bool { v.left > step.left }
+fn next_bank(bank: u1, settings: Settings) -> u1 { bank ^ (settings.banks == u32:2) as u1 }
 fn next_vector(v: Vector, step: Vector) -> Vector {
     Vector {
         addr: v.addr + step.addr, scale_addr: v.scale_addr + step.scale_addr,
@@ -234,7 +245,7 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
     if !valid {
         State { phase: ERROR, ..zero!<State>() }
     } else if rows.first.left == u32:0 || columns.first.left == u32:0 {
-        finish_job<TC>(s)
+        finish_job<TC>(s, slot)
     } else {
         State {
             phase: RUN, queue_base: s.queue_base, count: s.count,
@@ -252,9 +263,9 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
 
 // Moves a stream to its first read of the next tile. The tiles go down the rows, and then on to
 // the next columns. So weights stay on their columns until the rows run out.
-fn next_tile<WEIGHTS: bool>(s: Stream, job: Job) -> Stream {
+fn next_tile<WEIGHTS: bool>(s: Stream, job: Job, settings: Settings) -> Stream {
     let (axis, others) = if WEIGHTS { (job.columns, job.rows) } else { (job.rows, job.columns) };
-    let others_step = others.step.left << if WEIGHTS { u32:6 } else { u32:4 };
+    let others_step = others.step.left * if WEIGHTS { settings.tile_rows } else { TILE_COLUMNS };
     let more_others = s.others_left > others_step;
     let more = has_next(s.vector, axis.step);
     let next = next_vector(s.vector, axis.step);
@@ -269,7 +280,9 @@ fn next_tile<WEIGHTS: bool>(s: Stream, job: Job) -> Stream {
 }
 
 // Makes the next read of a stream. A read covers one 64-byte line at most.
-fn next_read<WEIGHTS: bool>(s: Stream, job: Job) -> (Stream, Read) {
+fn next_read<WEIGHTS: bool>(
+    s: Stream, job: Job, slot: Slot, settings: Settings,
+) -> (Stream, Read) {
     let axis = if WEIGHTS { job.columns } else { job.rows };
     let segment = s.block & !u32:31;
     let first_odd = is_odd(s.vector.addr);
@@ -279,8 +292,13 @@ fn next_read<WEIGHTS: bool>(s: Stream, job: Job) -> (Stream, Read) {
     let last_segment = job.blocks - segment <= u32:32;
     let ends_vector = s.has_scales && ((next_block as u5) == u5:0 || next_block == job.blocks);
     let more = has_next(s.vector, axis.step);
-    let last_vector = !more || s.index == if WEIGHTS { LAST_COLUMN } else { LAST_ROW };
+    let vectors = if WEIGHTS { TILE_COLUMNS } else { settings.tile_rows };
+    let last_vector = !more || s.index as u32 + u32:1 == vectors;
     let ends_bank = ends_vector && (last_vector || !WEIGHTS);
+    // Engines that split the columns all read the same rows, as long as they have a tile left.
+    let shared = !WEIGHTS && axis.step.left == u32:1;
+    let engines_left = s.others_left + slot.index;
+    let sharers = if engines_left < slot.engines { engines_left } else { slot.engines };
 
     let read = Read {
         valid: true,
@@ -290,6 +308,7 @@ fn next_read<WEIGHTS: bool>(s: Stream, job: Job) -> (Stream, Read) {
             s.vector.scale_addr + (segment as u64)
         },
         two_beats, id: s.bank ++ (!s.has_scales) as u1 ++ WEIGHTS as u1,
+        sharers: if shared { sharers as u6 } else { u6:0 },
     };
     let bank = Bank {
         requested: ends_bank,
@@ -301,7 +320,8 @@ fn next_read<WEIGHTS: bool>(s: Stream, job: Job) -> (Stream, Read) {
         ..s.banks[s.bank]
     };
     let moved = Stream {
-        banks: update(s.banks, s.bank, bank), bank: s.bank ^ (ends_bank as u1),
+        banks: update(s.banks, s.bank, bank),
+        bank: if ends_bank { next_bank(s.bank, settings) } else { s.bank },
         has_scales: !ends_vector, ..s
     };
     let next = if !s.has_scales {
@@ -314,13 +334,13 @@ fn next_read<WEIGHTS: bool>(s: Stream, job: Job) -> (Stream, Read) {
     } else if !last_segment {
         Stream { vector: s.tile, index: u6:0, block: next_block, ..moved }
     } else {
-        next_tile<WEIGHTS>(Stream { index: u6:0, ..moved }, job)
+        next_tile<WEIGHTS>(Stream { index: u6:0, ..moved }, job, settings)
     };
     (next, read)
 }
 
 // Puts the next read on the bus once the last one has been taken. The streams take turns.
-fn request(s: State, arready: bool) -> State {
+fn request(s: State, arready: bool, slot: Slot, settings: Settings) -> State {
     let weights = s.weights.active && !s.weights.banks[s.weights.bank].requested;
     let acts = s.acts.active && !s.acts.banks[s.acts.bank].requested;
     if s.read.valid && !arready {
@@ -328,10 +348,10 @@ fn request(s: State, arready: bool) -> State {
     } else if s.failed || !(weights || acts) {
         State { read: Read { valid: false, ..s.read }, ..s }
     } else if weights && !(acts && s.read.id as u1 as bool) {
-        let (weights, read) = next_read<true>(s.weights, s.job);
+        let (weights, read) = next_read<true>(s.weights, s.job, slot, settings);
         State { weights, read, reads: s.reads + u10:1, ..s }
     } else {
-        let (acts, read) = next_read<false>(s.acts, s.job);
+        let (acts, read) = next_read<false>(s.acts, s.job, slot, settings);
         State { acts, read, reads: s.reads + u10:1, ..s }
     }
 }
@@ -378,7 +398,7 @@ fn mac_place(s: State) -> Place {
 }
 
 // Moves past one MAC, and frees each bank after its last one.
-fn issue(s: State) -> State {
+fn issue(s: State, settings: Settings) -> State {
     let weights = s.weights.banks[s.weight_bank];
     let acts = s.acts.banks[s.act_bank];
     let ends_block = s.column == weights.last_column;
@@ -392,11 +412,11 @@ fn issue(s: State) -> State {
     State {
         column: if ends_block { u4:0 } else { s.column + u4:1 },
         block: if ends_acts { u5:0 } else { s.block + (ends_block as u5) },
-        act_bank: s.act_bank ^ (ends_acts as u1),
+        act_bank: if ends_acts { next_bank(s.act_bank, settings) } else { s.act_bank },
         acts: if ends_acts { free_bank(s.acts, s.act_bank) } else { s.acts },
-        weight_bank: s.weight_bank ^ (ends_weights as u1),
+        weight_bank: if ends_weights { next_bank(s.weight_bank, settings) } else { s.weight_bank },
         weights: if ends_weights { free_bank(s.weights, s.weight_bank) } else { s.weights },
-        sum_bank: s.sum_bank ^ (ends_tile as u1),
+        sum_bank: if ends_tile { next_bank(s.sum_bank, settings) } else { s.sum_bank },
         sums: if ends_tile { update(s.sums, s.sum_bank, sums) } else { s.sums },
         pending: update(s.pending, s.oldest + (s.in_flight as u4), Pending {
             place: mac_place(s), ends_tile
@@ -435,7 +455,7 @@ fn write_beat(offset: u64, split: bool, value: u24) -> (u64, Beat, u32, bool) {
 }
 
 // Points the writes at the next word of C, and frees the bank after the last.
-fn next_word(s: State) -> State {
+fn next_word(s: State, settings: Settings) -> State {
     let sums = s.sums[s.word.bank];
     let next_row = s.c_row + s.job.c_row_step;
     let next_tile = if sums.last_tile { s.c_tile + (s.job.c_column_step << u32:4) } else { s.c_tile };
@@ -452,7 +472,7 @@ fn next_word(s: State) -> State {
     } else {
         let c_row = if sums.last_tile { next_tile } else { next_row };
         State {
-            word: Place { bank: !s.word.bank, ..zero!<Place>() },
+            word: Place { bank: next_bank(s.word.bank, settings), ..zero!<Place>() },
             sums: update(s.sums, s.word.bank, zero!<Sums>()),
             c_tile: next_tile, c_row, c_word: c_row, ..s
         }
@@ -461,7 +481,7 @@ fn next_word(s: State) -> State {
 
 // Sends writes one after another without waiting for their responses.
 fn can_write(s: State) -> bool { s.has_word && s.responses != u6:63 }
-fn write(s: State, needs_split: bool, bus: MasterIn) -> State {
+fn write(s: State, needs_split: bool, bus: MasterIn, settings: Settings) -> State {
     let aw_done = s.aw_done || bus.awready;
     let w_done = s.w_done || bus.wready;
     let sent = can_write(s) && aw_done && w_done;
@@ -472,7 +492,7 @@ fn write(s: State, needs_split: bool, bus: MasterIn) -> State {
     } else if needs_split {
         State { split: true, aw_done: false, w_done: false, ..s }
     } else {
-        next_word(State { split: false, aw_done: false, w_done: false, ..s })
+        next_word(State { split: false, aw_done: false, w_done: false, ..s }, settings)
     };
     State {
         responses: s.responses + (sent as u6) - (bus.bvalid as u6),
@@ -483,14 +503,17 @@ fn write(s: State, needs_split: bool, bus: MasterIn) -> State {
 
 // Holds the result of a queue until all_done, when every engine that shares it has finished.
 fn step<TC: bool>(
-    s: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result_valid: bool,
-    word: u24,
+    s: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
+    result_valid: bool, word: u24,
 ) -> (State, Status, MasterOut, Buffers) {
     let (awaddr, wdata, wstrb, needs_split) = write_beat(s.c_word, s.split, word);
     let status = Status {
         ready: s.phase == IDLE,
         done: s.phase == DONE || s.phase == ERROR,
         error: s.phase == ERROR,
+        sharing: Sharing {
+            sharers: s.read.sharers, absent: (s.failed || s.phase == ERROR) && !s.read.valid
+        },
     };
     let bus_out = MasterOut {
         arvalid: s.read.valid, araddr: s.read.addr, arlen: s.read.two_beats as u8,
@@ -504,16 +527,15 @@ fn step<TC: bool>(
     let to_weights = bus.rid as u1 as bool;
     let bank = if to_weights { s.weights.banks[fill_bank] } else { s.acts.banks[fill_bank] };
     let issues = can_issue(s);
-    let moved = request(s, bus.arready);
-    let moved = if issues { issue(moved) } else { moved };
+    let moved = request(s, bus.arready, slot, settings);
+    let moved = if issues { issue(moved, settings) } else { moved };
     let moved = if result_valid { retire(moved) } else { moved };
-    let moved = write(moved, needs_split, bus);
-    // The buffer returns this word in the next cycle, so its bank must already be full.
-    let has_word = if moved.word == s.word && s.has_word {
-        true
-    } else {
-        s.sums[moved.word.bank].full && moved.sums[moved.word.bank].full && !moved.failed
-    };
+    let moved = write(moved, needs_split, bus, settings);
+    // The buffer returns this word in the next cycle, so its bank must already be full. A word that
+    // is on the bus stays there after a failure.
+    let on_bus = s.has_word && moved.word == s.word;
+    let has_word = s.sums[moved.word.bank].full && moved.sums[moved.word.bank].full &&
+                   (on_bus || !moved.failed);
     let moved = State { has_word, ..moved };
     let buffers = Buffers {
         fill_weights: filling && to_weights && !fill_scales,
@@ -539,7 +561,7 @@ fn step<TC: bool>(
                    !s.weights.banks[u1:0].requested && !s.weights.banks[u1:1].requested &&
                    !s.sums[u1:0].closed && !s.sums[u1:1].closed;
     let next = match s.phase {
-        IDLE => if cmd.start { fetch<TC>(cmd.queue_base, cmd.count) } else { s },
+        IDLE => if cmd.start { fetch<TC>(cmd.queue_base, cmd.count, slot) } else { s },
         LOAD => {
             let failed = s.failed || read_failed || (bus.rvalid && bus.rlast != s.has_low);
             if idle && s.failed {
@@ -556,7 +578,7 @@ fn step<TC: bool>(
             if idle && s.failed {
                 State { phase: ERROR, ..zero!<State>() }
             } else if idle && job_done {
-                finish_job<TC>(s)
+                finish_job<TC>(s, slot)
             } else if !bus.rvalid {
                 moved
             } else if to_weights {
@@ -571,23 +593,24 @@ fn step<TC: bool>(
 }
 
 pub fn engine(
-    state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result_valid: bool,
-    word: u24,
+    state: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
+    result_valid: bool, word: u24,
 ) -> (State, Status, MasterOut, Buffers) {
-    step<false>(state, cmd, slot, all_done, bus, result_valid, word)
+    step<false>(state, cmd, slot, settings, all_done, bus, result_valid, word)
 }
 
 pub fn tc_engine(
-    state: State, cmd: Command, slot: Slot, all_done: bool, bus: MasterIn, result_valid: bool,
-    word: u24,
+    state: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
+    result_valid: bool, word: u24,
 ) -> (State, Status, MasterOut, Buffers) {
-    step<true>(state, cmd, slot, all_done, bus, result_valid, word)
+    step<true>(state, cmd, slot, settings, all_done, bus, result_valid, word)
 }
 
 const ALONE = Slot { index: u32:0, engines: u32:1 };
+const SETTINGS = Settings { tile_rows: u32:64, banks: u32:2 };
 
 fn tc_step(s: State, cmd: Command, bus: MasterIn) -> (State, Status, MasterOut, Buffers) {
-    tc_engine(s, cmd, ALONE, true, bus, false, u24:0)
+    tc_engine(s, cmd, ALONE, SETTINGS, true, bus, false, u24:0)
 }
 
 #[test]
@@ -658,7 +681,7 @@ fn test_error_waits_for_the_bus_and_the_mac() {
     let (s, _, _, _) = tc_step(s, zero!<Command>(), last);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), nothing);
     assert_eq((s.phase, s.reads, s.in_flight), (RUN, u10:0, u5:1));
-    let (s, _, _, _) = tc_engine(s, zero!<Command>(), ALONE, true, nothing, true, u24:0);
+    let (s, _, _, _) = tc_engine(s, zero!<Command>(), ALONE, SETTINGS, true, nothing, true, u24:0);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), nothing);
     let (s, status, _, _) = tc_step(s, zero!<Command>(), nothing);
     assert_eq((status.done, status.error), (true, true));
@@ -678,7 +701,7 @@ fn test_rejects_bad_queues() {
     assert_eq(start(u64:1 << u32:40, u32:1), ERROR);
     // Only TC engines limit the address.
     let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
-    let (s, _, _, _) = engine(zero!<State>(), cmd, ALONE, true, zero!<MasterIn>(), false, u24:0);
+    let (s, _, _, _) = engine(zero!<State>(), cmd, ALONE, SETTINGS, true, zero!<MasterIn>(), false, u24:0);
     assert_eq(s.phase, LOAD);
 }
 
@@ -735,6 +758,23 @@ fn share(m: u32, n: u32, slot: Slot) -> (u32, u64) {
     }
 }
 
+#[test]
+fn test_engines_that_split_the_columns_share_the_rows() {
+    // Four engines split 131 columns. Only the first three have columns in a third tile.
+    let shape = u32:4 * u32:32 + u32:3 ++ u32:1 ++ u32:0 ++ GEMM;
+    let slot = Slot { index: u32:1, engines: u32:4 };
+    let s = State { phase: LOAD, count: u32:1, ..zero!<State>() };
+    let s = begin_job<true>(s, (u32:1 as uN[128]) ++ shape, Beat:0, slot);
+    let (_, read) = next_read<true>(s.weights, s.job, slot, SETTINGS);
+    assert_eq(read.sharers, u6:0);
+    let sharers = for (i, sharers) in u32:0..u32:3 {
+        let acts = Stream { others_left: s.acts.others_left - i * u32:64, ..s.acts };
+        let (_, read) = next_read<false>(acts, s.job, slot, SETTINGS);
+        update(sharers, i, read.sharers)
+    }(u6[3]:[0, ...]);
+    assert_eq(sharers, u6[3]:[4, 4, 3]);
+}
+
 fn check_shares<ENGINES: u32>(m: u32, n: u32, most: u32) {
     let (words, sum) = for (index, (words, sum)) in u32:0..ENGINES {
         let (w, o) = share(m, n, Slot { index, engines: ENGINES });
@@ -768,9 +808,9 @@ fn test_result_waits_for_every_engine() {
     for (phase, ()) in [DONE, ERROR] {
         let ended = State { phase, ..zero!<State>() };
         let (pins, bus) = (zero!<Command>(), zero!<MasterIn>());
-        let (s, status, _, _) = engine(ended, pins, ALONE, false, bus, false, u24:0);
+        let (s, status, _, _) = engine(ended, pins, ALONE, SETTINGS, false, bus, false, u24:0);
         assert_eq((s, status.ready, status.done, status.error), (ended, false, true, phase == ERROR));
-        let (s, _, _, _) = engine(ended, pins, ALONE, true, bus, false, u24:0);
+        let (s, _, _, _) = engine(ended, pins, ALONE, SETTINGS, true, bus, false, u24:0);
         assert_eq(s, zero!<State>());
     }(())
 }

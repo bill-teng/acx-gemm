@@ -94,7 +94,7 @@ The primary export is `build/tc32`. It instantiates 32 behavioral tensor cores. 
 | Traffic | Path | Assignment |
 |---|---|---|
 | B weight bytes | GDDR6 via 64 horizontal AXI NAPs | TC i uses readers 2i and 2i+1 |
-| Descriptors | DDR4 Direct Connect | One 64-byte line per job and TC, at queue_base |
+| Descriptors | DDR4 Direct Connect | One 64-byte line per job, at queue_base |
 | A activation bytes | DDR4 Direct Connect | Shared 512-bit AXI4 port |
 | A and B E8M0 scales | DDR4 Direct Connect | Separate arrays at sa_base and sb_base |
 | C packed FP24 | DDR4 Direct Connect | Assumed output location, with byte strobes |
@@ -104,7 +104,9 @@ GDDR6 holds only the B weight bytes. Everything else is in DDR4.
 
 [UG096, pp. 36–37](https://www.achronix.com/sites/default/files/docs/Speedster7t_DDR_User_Guide_UG096_1.pdf#page=36) describes the direct DDR4 port. [UG089, p. 15](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf#page=15) describes the horizontal NAPs. The [VP815 brief, p. 3](https://www.achronix.com/sites/default/files/docs/VectorPath_815_Accelerator_Card_Bittware_PB998_0.pdf#page=3) lists onboard DDR4 and GDDR6.
 
-[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC keeps up to 64 weight reads in flight. Each pair of TCs shares one internal client of [the DDR4 arbiter](dslx/core/ddr4_arbiter.x), with two buffers of one 64-byte line each, so one line can arrive while the other goes to its TC. The arbiter rotates among 16 internal clients and keeps up to 64 reads and 64 writes in flight. Every DDR4 read covers one 64-byte line at most. There is no cross-TC broadcast cache, so TCs that need the same activations each read them.
+[The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC keeps up to 64 weight reads in flight. Each pair of TCs shares one internal client of [the DDR4 arbiter](dslx/core/ddr4_arbiter.x), with two buffers of one 64-byte line each, so one line can arrive while the other goes to the TCs. The arbiter rotates among 16 internal clients and keeps up to 64 reads and 64 writes in flight. Every DDR4 read covers one 64-byte line at most.
+
+The arbiter broadcasts the reads that several TCs share. It waits until every TC that needs a line has asked for it, reads it once, and sends it to all of them. All TCs share the descriptors. When a job is split by columns, as in single-row decode, they also share A and its scales. A TC that fails drops out, so the others can finish the queue.
 
 Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
 
@@ -152,17 +154,26 @@ The [OCP MX format](https://www.opencompute.org/documents/ocp-microscaling-forma
 
 ## Dataflow and buffers
 
-An engine computes its share of C in tiles of up to 64 rows and 16 columns, and each tile in segments of up to 1024 elements of K. For each segment it reads the B weights of every column once and holds them while the rows of A stream past. Each beat of A meets all 16 columns before the next one arrives.
+An engine computes its share of C in tiles of up to `TILE_ROWS` rows and 16 columns, and each tile in segments of up to 1024 elements of K. For each segment it reads the B weights of every column once and holds them while the rows of A stream past. Each beat of A meets all 16 columns before the next one arrives.
 
 A buffer holds one partial sum for each output of the tile. A sum adds its blocks in ascending K order, one segment after another, so the result is the same as computing each output on its own. The sums of a tile take turns in the MAC, so a new MAC can start on every `clk` cycle with 16 columns. With fewer columns, the engine waits until a sum is ready.
 
-| Buffer | One of two banks holds | The other bank |
+| Buffer | One bank holds | With two banks, the other |
 |---|---|---|
 | Weights | 16 columns × 32 beats, and their scales | Fills with the next segment |
 | Activations | 1 row × 32 beats, and its scales | Fills with the next row |
-| Partial sums | 64 × 16 FP24 values | Is written to C |
+| Partial sums | `TILE_ROWS` × 16 FP24 values | Is written to C |
 
-One engine therefore reads each weight once per 64 rows, and each activation once per 16 columns. The 32 TCs share a DDR4 port that delivers two beats per cycle, or one beat every 16 cycles for each TC, which is why a tile has 16 columns. The buffers are written as synchronous RAMs in [gemm.v.in](rtl/gemm.v.in). Their mapping to block RAM has not been checked in synthesis.
+Two CMake options set the size of the buffers:
+
+| Option | Default | Effect |
+|---|---|---|
+| `TILE_ROWS` | 64 | Rows of A that use the weights before they are replaced, from 1 to 64. Each weight is read once per `TILE_ROWS` rows. Fewer rows need a smaller buffer of partial sums |
+| `BUFFER_BANKS` | 2 | 2 turns on double buffering. 1 halves the buffers, but the MAC then waits while they fill and while C is written |
+
+For example, `tox -e sim -- -DTILE_ROWS=16 -DBUFFER_BANKS=1` builds and tests a smaller engine. The results are the same with every setting. `BUFFER_BANKS` also sets the number of line buffers in the pair router.
+
+Each beat of A is read once per 16 columns. The buffers are written as synchronous RAMs in [gemm.v.in](rtl/gemm.v.in). Their mapping to block RAM has not been checked in synthesis.
 
 ## Command and memory layout
 
@@ -194,7 +205,7 @@ python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 
 
 After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, `TILE_ROWS` and `BUFFER_BANKS`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
 
 The port simulation gives each port its own memory bank. The ports divide each job themselves and write one shared C, which is checked in full. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 

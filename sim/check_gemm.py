@@ -20,7 +20,8 @@ OPERANDS = 4064
 STALL_PROBABILITY = 0.35
 STALL_SLOWDOWN = 1.65
 FP24_BYTES = 3
-TILE_ROWS = 64
+TILE_ROWS = int(cocotb.plusargs["tile_rows"])
+BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
 TILE_COLUMNS = 16
 SEGMENT_BLOCKS = 32
 SLOW_MEMORY = 60
@@ -541,7 +542,7 @@ async def full_matrix(d, case, stalls):
     check_cycles(result["cycles"], limit, stalls)
 
 
-@cocotb.test(skip=OP_SELECTED)
+@cocotb.test(skip=OP_SELECTED or BUFFER_BANKS == 1)
 async def slow_memory(d):
     """Double buffering hides the latency of the memory once the buffers are full."""
     await reset(d)

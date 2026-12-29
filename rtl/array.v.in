@@ -76,6 +76,8 @@ module gemm_array #(
       .ready(engine_ready[i]),
       .done(engine_done[i]),
       .error(engine_error[i]),
+      .sharers(),
+      .absent(),
       .arvalid(arvalid[i*1 +: 1]),
       .araddr(araddr[i*64 +: 64]),
       .arlen(arlen[i*8 +: 8]),

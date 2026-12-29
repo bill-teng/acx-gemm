@@ -1,6 +1,8 @@
 @GEMM_DEFINES@module gemm #(
     parameter [31:0] INDEX = 0,
-    parameter [31:0] ENGINES = 1
+    parameter [31:0] ENGINES = 1,
+    parameter [31:0] TILE_ROWS = @TILE_ROWS@,
+    parameter [31:0] BANKS = @BUFFER_BANKS@
 )(
     input wire clk,
 `ifdef GEMM_CLOCKED
@@ -29,6 +31,9 @@
     output wire done,
     /* verilator lint_on UNOPTFLAT */
     output wire error,
+    // Tells the TC array which reads are shared. Leave these open elsewhere.
+    output wire [5:0] sharers,
+    output wire absent,
     output wire arvalid,
     output wire [63:0] araddr,
     output wire [7:0] arlen,
@@ -60,8 +65,8 @@
   wire [4095:0] next_state;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
 
-  // Weights, activations and partial sums each have two banks. The engine fills one while the
-  // MAC uses the other.
+  // Weights, activations and partial sums each have one or two banks. With two, the engine fills
+  // one while the MAC uses the other.
   wire fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank;
   wire [3:0] fill_column;
   wire [4:0] fill_block;
@@ -70,16 +75,18 @@
   wire [10:0] place, result_place, word_place;
   wire result_valid;
   wire [23:0] result;
-  reg [255:0] weights [0:1023];
-  reg [255:0] weight_scales [0:31];
-  reg [255:0] acts [0:63];
-  reg [255:0] act_scales [0:1];
-  reg [23:0] sums0 [0:1023];
-  reg [23:0] sums1 [0:1023];
+  reg [255:0] weights [0:BANKS*512-1];
+  reg [255:0] weight_scales [0:BANKS*16-1];
+  reg [255:0] acts [0:BANKS*32-1];
+  reg [255:0] act_scales [0:BANKS-1];
+  reg [23:0] sums0 [0:TILE_ROWS*16-1];
+  reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*16 : 1)-1];
   reg [255:0] a, b, a_scales, b_scales;
   reg [23:0] sum0, sum1;
   reg [4:0] mac_block;
   reg mac_bank, mac_from_zero, word_bank;
+  // The top bits of an address are always zero if its buffer is smaller.
+  /* verilator lint_off WIDTHTRUNC */
   always @(posedge clk) begin
     if (fill_weights) weights[{fill_bank, fill_column, fill_block}] <= rdata;
     if (fill_weight_scales) weight_scales[{fill_bank, fill_column}] <= rdata;
@@ -98,6 +105,7 @@
     mac_from_zero <= from_zero;
     word_bank <= word_place[10];
   end
+  /* verilator lint_on WIDTHTRUNC */
   wire [7:0] sa = a_scales[8*mac_block +: 8];
   wire [7:0] sb = b_scales[8*mac_block +: 8];
   wire [23:0] acc = mac_from_zero ? 24'b0 : mac_bank ? sum1 : sum0;
@@ -156,10 +164,11 @@
   assign result_valid = issued;
   mac arithmetic(.a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(result));
 `endif
-  engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done),
+  engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}),
+    .settings({TILE_ROWS, BANKS}), .all_done(all_done),
     .bus({arready, rvalid, rdata, rresp, rlast, rid, awready, wready, bvalid, bresp}),
     .result_valid(result_valid), .word(word),
-    .out({next_state, {ready, done, error},
+    .out({next_state, {ready, done, error, sharers, absent},
       {arvalid, araddr, arlen, arid, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready},
       {fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank, fill_column, fill_block,
        issue, from_zero, weight_bank, act_bank, block, place, result_place, word_place}}));

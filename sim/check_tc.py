@@ -6,7 +6,16 @@ from collections import deque
 import acx
 import cocotb
 import torch
-from check_gemm import assert_fp24_equal, check_cycles, expected, inputs, tick
+from check_gemm import (
+    SEGMENT_BLOCKS,
+    TILE_COLUMNS,
+    TILE_ROWS,
+    check_cycles,
+    expected,
+    inputs,
+    share,
+    tick,
+)
 from cocotb.triggers import Timer
 
 CORES = int(cocotb.plusargs["num_tc"])
@@ -20,34 +29,80 @@ RESPONSE_STALL = 0.15
 DDR_LATENCY = 30
 # The second reader of a core is faster, so its beats arrive before the first reader's.
 NAP_LATENCY = (45, 40)
-# Reads each core makes per job, by decode mode. GDDR6 serves b in beats, and DDR4 the rest
-# in lines. A row of A starts in the middle of a line, so its four beats span three lines.
-CORE_READS = {
-    False: {"queue": 1, "a": 9, "sa": 3, "sb": 3, "b": 12},
-    True: {"queue": 1, "a": 3, "sa": 1, "sb": 4, "b": 16},
-}
-# Limits for 32 cores. Memory always stalls at random here, so they leave about 10%.
-CYCLE_LIMITS = {False: 1380, True: 775}
 
 
 def field(word, i, width=1):
     return (word >> (i * width)) & ((1 << width) - 1)
 
 
-async def run(d, decode, k, seed):
+def count_reads(m, n, k, addr_a):
+    """DDR4 lines and GDDR6 beats that the cores read for one job.
+
+    Cores that split the columns share their reads of A. Core 0 takes part in all of them.
+    """
+    blocks = -(-k // 32)
+    segments = range(0, blocks, SEGMENT_BLOCKS)
+    shares = [share(m, n, core, CORES) for core in range(CORES)]
+
+    def lines(row):
+        first = addr_a // 32 + row * blocks
+        return sum(
+            (first + min(block + SEGMENT_BLOCKS, blocks) - 1) // 2
+            - (first + block) // 2
+            + 1
+            for block in segments
+        )
+
+    def tiles(vectors, size):
+        return -(-len(vectors) // size)
+
+    passes = tiles(shares[0][1], TILE_COLUMNS)
+    columns = sum(len(c) * tiles(r, TILE_ROWS) for r, c in shares)
+    return {
+        "queue": 1,
+        "a": passes * sum(map(lines, range(m))),
+        "sa": passes * m * len(segments),
+        "sb": columns * len(segments),
+        "b": columns * blocks,
+    }
+
+
+async def run(d, sizes, seed, failed=()):
+    """Queue a job of each size, and check C. Weights reach the `failed` cores as errors."""
     gen = torch.Generator().manual_seed(seed)
     rng = random.Random(seed)
-    # Each core gets three rows, or four columns when there is a single row.
-    m, n = (1, 4 * CORES) if decode else (3 * CORES, 3)
-    a, sa = inputs(m, k, gen)
-    b, sb = inputs(n, k, gen)
-    addr_a, addr_sa, addr_sb, addr_c = 0x100020, 0x200000, 0x300000, 0x400000
-    addr_queue, addr_b = 0x80000, 0x100000000
-    queue = bytes(
-        acx.gemm_descriptor(m, n, k, decode, addr_a, addr_b, addr_sa, addr_sb, addr_c)
-    )
+    ddr, gddr, jobs = [], [], []
+    descriptors = b""
+    reads = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
+    addr_queue, end, addr_b = 0x80000, 0x100000, 0x100000000
+    for m, n, k in sizes:
+        a, sa = inputs(m, k, gen)
+        b, sb = inputs(n, k, gen)
+        addresses = []
+        # A starts in the middle of a line.
+        for name, size in (
+            ("a", len(a)),
+            ("sa", len(sa)),
+            ("sb", len(sb)),
+            ("c", 3 * m * n),
+        ):
+            addresses.append(end + (32 if name == "a" else 0))
+            end = -(-(addresses[-1] + size) // DC_BYTES) * DC_BYTES
+        addr_a, addr_sa, addr_sb, addr_c = addresses
+        ddr += [("a", addr_a, a), ("sa", addr_sa, sa), ("sb", addr_sb, sb)]
+        gddr.append((addr_b, b, m, n))
+        descriptors += bytes(
+            acx.gemm_descriptor(
+                m, n, k, m == 1, addr_a, addr_b, addr_sa, addr_sb, addr_c
+            )
+        )
+        for name, count in count_reads(m, n, k, addr_a).items():
+            reads[name] += count
+        jobs.append((m, n, addr_c, expected(a, b, sa, sb, m, n, k)))
+        addr_b += len(b)
+    ddr.append(("queue", addr_queue, descriptors))
     d.queue_base.value = addr_queue
-    d.count.value = 1
+    d.count.value = len(sizes)
     d.start.value = 1
     assert d.ready.value
     await tick(d)
@@ -57,15 +112,10 @@ async def run(d, decode, k, seed):
     sent = set()
     aws, wds, responses = deque(), deque(), deque()
     touched = [0] * NAPS
-    counts = {"queue": 0, "a": 0, "sa": 0, "sb": 0, "b": 0}
+    counts = dict.fromkeys(reads, 0)
     early = parallel = overlaps = 0
     memory = {}
-    ddr = [
-        ("queue", addr_queue, queue),
-        ("a", addr_a, a),
-        ("sa", addr_sa, sa),
-        ("sb", addr_sb, sb),
-    ]
+    d.rresp.value = sum(2 << (2 * i) for i in range(NAPS) if i // 2 in failed)
     for cycle in range(50000):
         ar = rng.getrandbits(NAPS)
         d.arready.value = ar
@@ -95,8 +145,8 @@ async def run(d, decode, k, seed):
         def get(name):
             return int(getattr(d, name).value)
 
-        assert not get("error")
         if get("done"):
+            assert get("error") == bool(failed)
             assert not any((*pending, aws, wds, responses))
             await tick(d)
             break
@@ -116,11 +166,12 @@ async def run(d, decode, k, seed):
                 if not field(requests, i):
                     continue
                 address = field(aa, i, 64)
-                t = i // 2
-                offset = address - addr_b
-                assert address % 32 == 0 and 0 <= offset < len(b)
-                if decode:
-                    assert offset // (len(b) // n) % CORES == t
+                assert address % 32 == 0
+                ((base, b, m, n),) = (
+                    job for job in gddr if 0 <= address - job[0] < len(job[1])
+                )
+                offset = address - base
+                assert offset // (len(b) // n) in share(m, n, i // 2, CORES)[1]
                 touched[i] += 1
                 counts["b"] += 1
                 if i % 2 == 0 and field(requests, i + 1):
@@ -156,30 +207,30 @@ async def run(d, decode, k, seed):
             aw, (word, enable) = aws.popleft(), wds.popleft()
             for off in range(DC_BYTES):
                 if field(enable, off):
-                    assert (
-                        aw + off not in memory
-                        and addr_c <= aw + off < addr_c + 3 * m * n
-                    )
+                    assert aw + off not in memory
                     memory[aw + off] = field(word, off, 8)
             responses.append(cycle + DDR_LATENCY)
         await tick(d)
     else:
         raise AssertionError("the array never finished")
+    words = 0
+    for m, n, addr_c, want in jobs:
+        for core in set(range(CORES)) - set(failed):
+            rows, cols = share(m, n, core, CORES)
+            words += len(rows) * len(cols)
+            for j in (row * n + col for row in rows for col in cols):
+                got = bytes(memory[addr_c + 3 * j + h] for h in range(3))
+                assert int.from_bytes(got, "little") == want[j], (m, n, core, j)
+    if failed:
+        return
+    assert len(memory) == 3 * words
     assert all(touched) and parallel and early and overlaps
-    reads = {name: CORES * count for name, count in CORE_READS[decode].items()}
     assert counts == reads, f"made reads {counts}, expected {reads}"
-    assert len(memory) == 3 * m * n
-    got_words = [
-        int.from_bytes(bytes(memory[addr_c + 3 * j + h] for h in range(3)), "little")
-        for j in range(m * n)
-    ]
-    assert_fp24_equal(got_words, expected(a, b, sa, sb, m, n, k))
-    cocotb.log.info("decode=%s: %d cycles, reads %s", decode, cycle + 1, counts)
-    check_cycles(cycle + 1, CYCLE_LIMITS[decode], stalls=False)
+    cocotb.log.info("%s: %d cycles, reads %s", sizes, cycle + 1, counts)
+    return cycle + 1
 
 
-@cocotb.test()
-async def tc_array(d):
+async def reset(d):
     torch.set_num_threads(1)
     for pin in [
         "start",
@@ -222,6 +273,12 @@ async def tc_array(d):
     await tick(d)
     d.rst.value = 0
     await tick(d)
+
+
+@cocotb.test()
+async def tc_array(d):
+    """Time a job that is split by rows, and one that is split by columns."""
+    await reset(d)
     # An empty queue is an error. So is an address beyond DDR4, which must never wrap
     # into another tensor.
     for queue_base, count in ((1 << 40, 1), (0, 0)):
@@ -232,5 +289,30 @@ async def tc_array(d):
         assert d.done.value and d.error.value and not d.dc_arvalid.value
         d.start.value = 0
         await tick(d)
-    await run(d, False, 97, 815)
-    await run(d, True, 128, 816)
+    # Each core gets three rows, or four columns when there is a single row.
+    # Memory always stalls at random here, so the limits leave about 10%.
+    for size, limit in (((3 * CORES, 3, 97), 1400), ((1, 4 * CORES, 128), 610)):
+        check_cycles(await run(d, [size], 815), limit, stalls=False)
+
+
+# Some cores have nothing to do in the first job. In the others, only the first three cores
+# go over A, or over the weights, a second time.
+UNEVEN = [
+    (1, 3, 1057),
+    (1, TILE_COLUMNS * CORES + 3, 33),
+    (TILE_ROWS * CORES + 3, 1, 33),
+]
+
+
+@cocotb.test()
+async def uneven_jobs(d):
+    await reset(d)
+    await run(d, UNEVEN, 816)
+
+
+@cocotb.test()
+@cocotb.parametrize(failed=[(0,), (1,), (0, 1, 3)])
+async def failed_cores(d, failed):
+    """Cores that fail stop sharing reads, and the others still finish the queue."""
+    await reset(d)
+    await run(d, UNEVEN, 817, [core for core in failed if core < CORES] or [0])
