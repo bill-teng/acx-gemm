@@ -106,7 +106,9 @@ GDDR6 holds only the B weight bytes. Everything else is in DDR4.
 
 [The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat uses the first reader. Each TC keeps up to 64 weight reads in flight. In front of the router, each reader has a buffer of 64 beats, so it never refuses data and never waits for the other reader. Each pair of TCs shares one internal client of [the DDR4 arbiter](dslx/core/ddr4_arbiter.x), with two buffers of one 64-byte line each, so one line can arrive while the other goes to the TCs. The arbiter rotates among 16 internal clients and keeps up to 64 reads and 64 writes in flight. Every DDR4 read covers one 64-byte line at most.
 
-With `COMBINE_WRITES`, the arbiter also shares writes. When it takes a write, it takes the writes that other pairs have waiting for the same 64-byte line, and sends them to DDR4 as one. It never waits for a write that has not arrived, so the number of writes depends on timing. Every TC in a write gets its response, so a failed write fails all of them.
+With `MERGE_WRITES`, the arbiter also shares writes. When it takes a write, it takes the writes that other pairs have waiting for the same 64-byte line, and sends them to DDR4 as one. It never waits for a write that has not arrived, so the number of writes depends on timing. Every TC in a write gets its response, so a failed write fails all of them.
+
+`MERGE_WRITES` is off by default because merging may cost too much timing. XLS's asap7 estimate of the longest path through the arbiter, as one combinational stage, is 2712 ps without it and 4218 ps with it. These figures come from XLS's model of an ASIC library, not from FPGA timing analysis. Merging helps jobs that are split by columns, such as single-row decode, where values that are next to each other in C come from different cores. The build without it generates another top of [ddr4_arbiter.x](dslx/core/ddr4_arbiter.x), which has none of the merging hardware.
 
 The arbiter broadcasts the reads that several TCs share. It waits until every TC that needs a line has asked for it, reads it once, and sends it to all of them. All TCs share the descriptors. When a job is split by columns, as in single-row decode, they also share A and its scales. A TC that fails drops out, so the others can finish the queue.
 
@@ -166,19 +168,20 @@ A buffer holds one partial sum for each output of the tile. A sum adds its block
 | Activations | 1 row × 32 beats, and its scales | Fills with the next row |
 | Partial sums | `TILE_ROWS` × 16 FP24 values | Is written to C |
 
-Two CMake options set the size of the buffers, and a third sets how C is written:
+Two CMake options set the size of the buffers, and two set how C is written:
 
 | Option | Default | Effect |
 |---|---|---|
 | `TILE_ROWS` | 64 | Rows of A that use the weights before they are replaced, from 1 to 64. Each weight is read once per `TILE_ROWS` rows. Fewer rows need a smaller buffer of partial sums |
 | `BUFFER_BANKS` | 2 | 2 turns on double buffering. 1 halves the buffers, but the MAC then waits while they fill and while C is written |
 | `COMBINE_WRITES` | 1 | 1 merges values of C that are next to each other into one write. 0 writes each value on its own |
+| `MERGE_WRITES` | 0 | 1 makes the [DDR4 arbiter of the TC array](#tc32-memory-topology) merge the writes of different pairs of TCs to one 64-byte line |
 
 For example, `tox -e sim -- -DTILE_ROWS=16 -DBUFFER_BANKS=1` builds and tests a smaller engine. The results are the same with every setting. `BUFFER_BANKS` also sets the number of line buffers in the pair router.
 
 Each beat of A is read once per 16 columns.
 
-An engine writes the sums of a tile row by row. It packs each value into the beat that goes on the bus next, and keeps the beat open while the next value of the tile belongs in it too. A value that crosses a beat boundary is split between two beats. A beat never waits for the next tile. Values that are next to each other in C can also come from different engines. The [TC array](#tc32-memory-topology) merges those that wait to be written at the same time, while each port of an array writes on its own.
+An engine writes the sums of a tile row by row. It packs each value into the beat that goes on the bus next, and keeps the beat open while the next value of the tile belongs in it too. A value that crosses a beat boundary is split between two beats. A beat never waits for the next tile. Values that are next to each other in C can also come from different engines. With `MERGE_WRITES`, the [TC array](#tc32-memory-topology) merges those of different pairs that wait to be written at the same time. Each port of an array writes on its own.
 
 The buffers are written as synchronous RAMs in [gemm.v.in](rtl/gemm.v.in). Their mapping to block RAM has not been checked in synthesis.
 
@@ -212,7 +215,7 @@ python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 
 
 After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The GEMM and TC simulations also check the exact number of bytes or beats moved. The exception is the number of writes of the TC array with `COMBINE_WRITES`, which depends on timing. It must be at least the number of 64-byte lines of C and at most the number of beats that the engines send. With the default settings, the two timed jobs must also write less often than if the arbiter never merged the writes of two pairs. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, `TILE_ROWS`, `BUFFER_BANKS` and `COMBINE_WRITES`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+The GEMM and TC simulations also check the exact number of bytes or beats moved. The exception is the number of writes of the TC array with `MERGE_WRITES` and more than one pair of TCs, which depends on timing. It must be at least the number of 64-byte lines of C and less than the number of beats that the engines send. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, `TILE_ROWS`, `BUFFER_BANKS` and `COMBINE_WRITES`. The TC32 limits also need the default `NUM_TC` and `MERGE_WRITES`. The limits are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
 
 The port simulation gives each port its own memory bank. The ports divide each job themselves and write one shared C, which is checked in full. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 

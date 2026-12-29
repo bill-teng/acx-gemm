@@ -153,10 +153,10 @@ module gemm_array #(
   wire [16*7-1:0] grants;
   wire [518:0] reply;
   wire [1:0] write_reply;
-  reg [5133:0] dc_state;
-  wire [5133:0] dc_next;
-  always @(posedge clk) dc_state <= rst ? 5134'b0 : dc_next;
-  ddr4_arbiter arbiter(.s(dc_state), .combine_writes(1'd@COMBINE_WRITES@), .requests(requests), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
+  reg [@DC_STATE_BITS@-1:0] dc_state;
+  wire [@DC_STATE_BITS@-1:0] dc_next;
+  always @(posedge clk) dc_state <= rst ? @DC_STATE_BITS@'b0 : dc_next;
+  ddr4_arbiter arbiter(.s(dc_state), .requests(requests), .dc({dc_arready, dc_rvalid, dc_rdata, dc_rresp, dc_rlast, dc_awready, dc_wready, dc_bvalid, dc_bresp}),
     .out({dc_next, grants, reply, write_reply, {dc_arvalid, dc_araddr, dc_rready, dc_awvalid, dc_awaddr, dc_wvalid, dc_wdata, dc_wstrb, dc_bready}}));
   // The router takes the beats of its two readers in turn, and its RREADY is a combinational function
   // of RVALID, which AXI forbids. So each NAP accepts every beat into a buffer for the router.

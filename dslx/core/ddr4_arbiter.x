@@ -64,12 +64,12 @@ struct Reader {
     high: bool,
 }
 
-// Exact width = 5134 bits to match tc_array.v.in.
-pub struct State {
+// Exact widths to match CMakeLists.txt: 3406 bits with a WRITER of 5 bits, and 5134 with one of 32.
+pub struct State<WRITER: u32> {
     ar_valid: bool, ar_line: u34, reader: Reader, ar_client: u4,
     readers: Reader[64], oldest_read: u6, reads: u7,
     aw_valid: bool, w_valid: bool, aw_line: u34, wdata: Line, wstrb: u64, w_client: u4,
-    writers: u32[64], oldest_write: u6, writes: u7,  // One bit for each TC in each write
+    writers: uN[WRITER][64], oldest_write: u6, writes: u7,
 }
 
 // Finds the first client that wants a turn, starting after the last one that had one.
@@ -114,6 +114,15 @@ fn is_high(addr: u40) -> bool { ((addr >> u32:5) as u1) as bool }
 
 fn line_of(addr: u40) -> u34 { (addr >> u32:6) as u34 }
 
+// Moves a write to its half of the line.
+fn line_write(request: Request) -> (Line, u64) {
+    if is_high(request.awaddr) {
+        (request.wdata ++ Half:0, request.wstrb ++ u32:0)
+    } else {
+        (request.wdata as Line, request.wstrb as u64)
+    }
+}
+
 // Puts the writes of the clients in `takes` into one line.
 fn merge(requests: Request[16], takes: bool[16]) -> (u32, Line, u64) {
     for (i, (tcs, data, strb)): (u32, (u32, Line, u64)) in u32:0..u32:16 {
@@ -121,17 +130,43 @@ fn merge(requests: Request[16], takes: bool[16]) -> (u32, Line, u64) {
         if !takes[i] {
             (tcs, data, strb)
         } else {
-            let high = is_high(request.awaddr);
-            (tcs | (u32:1 << ((i as u4) ++ request.w_tc)),
-             data | if high { request.wdata ++ Half:0 } else { request.wdata as Line },
-             strb | if high { request.wstrb ++ u32:0 } else { request.wstrb as u64 })
+            let (line, enable) = line_write(request);
+            (tcs | (u32:1 << ((i as u4) ++ request.w_tc)), data | line, strb | enable)
         }
     }((u32:0, Line:0, u64:0))
 }
 
-pub fn ddr4_arbiter(
-    s: State, combine_writes: bool, requests: Request[16], dc: DcIn,
-) -> (State, Grant[16], Reply, WriteReply, DcOut) {
+// The arbiters differ only in the two functions below and in the width of WRITER.
+
+// Gives the clients whose writes go to DDR4 with the write of `client`, what to keep to answer their
+// TCs, and the line. Without merging, the write goes alone and five bits name its TC. With merging,
+// the other writes to the same line go along, and each TC has a bit. The arbiter never waits for more
+// of them to come.
+fn writes_with<MERGE: bool, WRITER: u32>(
+    requests: Request[16], client: u4,
+) -> (bool[16], uN[WRITER], Line, u64) {
+    let first = requests[client];
+    const if MERGE {
+        let takes = for (i, takes): (u32, bool[16]) in u32:0..u32:16 {
+            let request = requests[i];
+            update(takes, i, request.wvalid && line_of(request.awaddr) == line_of(first.awaddr))
+        }(zero!<bool[16]>());
+        let (tcs, data, strb) = merge(requests, takes);
+        (takes, tcs as uN[WRITER], data, strb)
+    } else {
+        let (data, strb) = line_write(first);
+        (update(zero!<bool[16]>(), client, true), (client ++ first.w_tc) as uN[WRITER], data, strb)
+    }
+}
+
+// Finds the TCs that a write response is for.
+fn answered<MERGE: bool, WRITER: u32>(writer: uN[WRITER]) -> u32 {
+    const if MERGE { writer as u32 } else { u32:1 << writer }
+}
+
+fn step<MERGE: bool, WRITER: u32 = {if MERGE { u32:32 } else { u32:5 }}>(
+    s: State<WRITER>, requests: Request[16], dc: DcIn,
+) -> (State<WRITER>, Grant[16], Reply, WriteReply, DcOut) {
     // Reads
     let arvalid = s.ar_valid && s.reads != u7:64;
     let ar_sent = arvalid && dc.arready;
@@ -151,16 +186,10 @@ pub fn ddr4_arbiter(
     let (writes, w_client) = next_client(map(requests, |q: Request| -> bool { q.wvalid }), s.w_client);
     let takes_write = writes && !aw_left && !w_left && s.writes != u7:64;
     let w = requests[w_client];
-    // The other writes to the same line go along. The arbiter never waits for more of them to come.
-    let takes = for (i, takes): (u32, bool[16]) in u32:0..u32:16 {
-        let request = requests[i];
-        let joins = combine_writes && request.wvalid && line_of(request.awaddr) == line_of(w.awaddr);
-        update(takes, i, takes_write && (i == w_client as u32 || joins))
-    }(zero!<bool[16]>());
-    let (w_tcs, wdata, wstrb) = merge(requests, takes);
-    let writer = s.writers[s.oldest_write];
+    let (takes, writer, wdata, wstrb) = writes_with<MERGE, WRITER>(requests, w_client);
+    let answers = answered<MERGE, WRITER>(s.writers[s.oldest_write]);
 
-    let next = State {
+    let next = State<WRITER> {
         ar_valid: takes_read || (s.ar_valid && !ar_sent),
         ar_line: if takes_read { line_of(ar.araddr) } else { s.ar_line },
         reader: if takes_read {
@@ -182,7 +211,7 @@ pub fn ddr4_arbiter(
         wstrb: if takes_write { wstrb } else { s.wstrb },
         w_client: if takes_write { w_client } else { s.w_client },
         writers: if takes_write {
-            update(s.writers, s.oldest_write + (s.writes as u6), w_tcs)
+            update(s.writers, s.oldest_write + (s.writes as u6), writer)
         } else { s.writers },
         oldest_write: s.oldest_write + (dc.bvalid as u6),
         writes: s.writes + (takes_write as u7) - (dc.bvalid as u7),
@@ -191,8 +220,8 @@ pub fn ddr4_arbiter(
         update(grants, i, Grant {
             arready: pair_of(if takes_read { read_tcs[ar_client] } else { u32:0 }, i),
             rvalid: pair_of(if read_done { reader.tcs } else { u32:0 }, i),
-            wready: takes[i],
-            bvalid: pair_of(if dc.bvalid { writer } else { u32:0 }, i),
+            wready: takes_write && takes[i],
+            bvalid: pair_of(if dc.bvalid { answers } else { u32:0 }, i),
         })
     }(zero!<Grant[16]>());
     let reply = Reply {
@@ -207,8 +236,22 @@ pub fn ddr4_arbiter(
     (next, grants, reply, WriteReply { resp: dc.bresp }, dc_out)
 }
 
+pub fn ddr4_arbiter(
+    s: State<u32:5>, requests: Request[16], dc: DcIn,
+) -> (State<u32:5>, Grant[16], Reply, WriteReply, DcOut) {
+    step<false>(s, requests, dc)
+}
+
+pub fn merging_ddr4_arbiter(
+    s: State<u32:32>, requests: Request[16], dc: DcIn,
+) -> (State<u32:32>, Grant[16], Reply, WriteReply, DcOut) {
+    step<true>(s, requests, dc)
+}
+
 #[test]
-fn test_state_matches_the_register() { assert_eq(bit_count<State>(), u32:5134); }
+fn test_state_matches_the_register() {
+    assert_eq((bit_count<State<u32:5>>(), bit_count<State<u32:32>>()), (u32:3406, u32:5134));
+}
 
 #[test]
 fn test_a_shared_read_waits_for_every_tc_that_still_runs() {
@@ -222,23 +265,23 @@ fn test_a_shared_read_waits_for_every_tc_that_still_runs() {
     // TC 3 still makes a read of its own, which goes first.
     let requests = update(nobody, u32:0, both);
     let requests = update(requests, u32:1, Request { waits: [true, false], ar_tc: u1:1, ..private });
-    let (_, grants, _, _, _) = ddr4_arbiter(zero!<State>(), true, requests, dc);
+    let (_, grants, _, _, _) = ddr4_arbiter(zero!<State<u32:5>>(), requests, dc);
     assert_eq((grants[0].arready, grants[1].arready), (none, bool[2]:[false, true]));
 
     // TC 0 has failed, so TC 1 leads.
     let first = Request { waits: [false, true], absent: [true, false], ar_tc: u1:1, ..shared };
     let requests = update(update(nobody, u32:0, first), u32:1, both);
-    let (s, grants, _, _, _) = ddr4_arbiter(zero!<State>(), true, requests, dc);
+    let (s, grants, _, _, _) = ddr4_arbiter(zero!<State<u32:5>>(), requests, dc);
     assert_eq((grants[0].arready, grants[1].arready), (bool[2]:[false, true], bool[2]:[true, true]));
 
     // The line waits until both pairs have room.
-    let (s, _, _, _, bus) = ddr4_arbiter(s, true, nobody, dc);
+    let (s, _, _, _, bus) = ddr4_arbiter(s, nobody, dc);
     assert_eq((bus.arvalid, bus.araddr), (true, u40:0x80));
     let line = DcIn { rvalid: true, rlast: true, ..dc };
     let room = Request { rready: true, ..zero!<Request>() };
-    let (s, grants, _, _, bus) = ddr4_arbiter(s, true, update(nobody, u32:0, room), line);
+    let (s, grants, _, _, bus) = ddr4_arbiter(s, update(nobody, u32:0, room), line);
     assert_eq((grants[0].rvalid, bus.rready), (none, false));
-    let (_, grants, _, _, bus) = ddr4_arbiter(s, true, update(update(nobody, u32:0, room), u32:1, room), line);
+    let (_, grants, _, _, bus) = ddr4_arbiter(s, update(update(nobody, u32:0, room), u32:1, room), line);
     assert_eq((grants[0].rvalid, grants[1].rvalid), (bool[2]:[false, true], bool[2]:[true, true]));
     assert_eq(bus.rready, true);
 }
@@ -254,13 +297,39 @@ fn test_writes_to_a_line_go_together() {
     let other = Request { awaddr: u40:0x80, ..low };
     let nobody = zero!<Request[16]>();
     let requests = update(update(update(nobody, u32:2, low), u32:5, other), u32:9, high);
-    let (s, grants, _, _, _) = ddr4_arbiter(zero!<State>(), true, requests, dc);
+    let (s, grants, _, _, _) = merging_ddr4_arbiter(zero!<State<u32:32>>(), requests, dc);
     assert_eq((grants[2].wready, grants[5].wready, grants[9].wready), (true, false, true));
 
     let done = DcIn { bvalid: true, ..dc };
-    let (_, grants, _, _, bus) = ddr4_arbiter(s, true, nobody, done);
+    let (_, grants, _, _, bus) = merging_ddr4_arbiter(s, nobody, done);
     assert_eq((bus.awaddr, bus.wdata, bus.wstrb), (u40:0x40, Half:0x22 ++ Half:0x11, u32:2 ++ u32:1));
     let none = bool[2]:[false, false];
     assert_eq((grants[2].bvalid, grants[5].bvalid, grants[9].bvalid),
               (bool[2]:[true, false], none, bool[2]:[false, true]));
+}
+
+#[test]
+fn test_writes_go_one_at_a_time_without_merging() {
+    let dc = DcIn { awready: true, wready: true, ..zero!<DcIn>() };
+    let low = Request {
+        wvalid: true, awaddr: u40:0x40, wdata: Half:0x11, wstrb: u32:1,
+        ..zero!<Request>()
+    };
+    let high = Request { awaddr: u40:0x60, wdata: Half:0x22, wstrb: u32:2, w_tc: u1:1, ..low };
+    let nobody = zero!<Request[16]>();
+    let requests = update(update(nobody, u32:2, low), u32:9, high);
+    let (s, grants, _, _, _) = ddr4_arbiter(zero!<State<u32:5>>(), requests, dc);
+    assert_eq((grants[2].wready, grants[9].wready), (true, false));
+
+    let (s, grants, _, _, bus) = ddr4_arbiter(s, update(nobody, u32:9, high), dc);
+    assert_eq(grants[9].wready, true);
+    assert_eq((bus.wdata, bus.wstrb), (Half:0x11 as Line, u32:1 as u64));
+
+    let done = DcIn { bvalid: true, ..dc };
+    let (s, grants, _, _, bus) = ddr4_arbiter(s, nobody, done);
+    assert_eq((bus.wdata, bus.wstrb), (Half:0x22 ++ Half:0, u32:2 ++ u32:0));
+    let none = bool[2]:[false, false];
+    assert_eq((grants[2].bvalid, grants[9].bvalid), (bool[2]:[true, false], none));
+    let (_, grants, _, _, _) = ddr4_arbiter(s, nobody, done);
+    assert_eq((grants[2].bvalid, grants[9].bvalid), (none, bool[2]:[false, true]));
 }

@@ -7,7 +7,6 @@ import acx
 import cocotb
 import torch
 from check_gemm import (
-    COMBINE_WRITES,
     SEGMENT_BLOCKS,
     TILE_COLUMNS,
     TILE_ROWS,
@@ -21,7 +20,9 @@ from check_gemm import (
 from cocotb.triggers import Timer
 
 CORES = int(cocotb.plusargs["num_tc"])
+MERGE_WRITES = int(cocotb.plusargs["merge_writes"])
 NAPS = 2 * CORES
+PAIRS = (CORES + 1) // 2
 DATA_BITS = NAPS * 256
 DC_SIZE = 6
 DC_BYTES = 1 << DC_SIZE
@@ -73,8 +74,6 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
     """Queue a job of each size, and check C. Weights reach the `failed` cores as errors.
 
     With `shared_path`, the two readers of a core return their beats on one path.
-    Returns the cycles, the DDR4 writes, and the beats of C that hold values of each
-    pair of cores, counted pair by pair.
     """
     gen = torch.Generator().manual_seed(seed)
     rng = random.Random(seed)
@@ -242,7 +241,6 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
     else:
         raise AssertionError("the array never finished")
     words = beats = 0
-    pair_beats = set()
     for m, n, addr_c, want in jobs:
         for core in set(range(CORES)) - set(failed):
             rows, cols = share(m, n, core, CORES)
@@ -250,24 +248,22 @@ async def run(d, sizes, seed, failed=(), shared_path=False):
             beats += written_beats(rows, cols, 0, n)
             for j in (row * n + col for row in rows for col in cols):
                 got = bytes(memory[addr_c + 3 * j + h] for h in range(3))
-                pair_beats.update(
-                    (core // 2, (addr_c + 3 * j + h) // 32) for h in range(3)
-                )
                 assert int.from_bytes(got, "little") == want[j], (m, n, core, j)
     if failed:
         return
     assert len(memory) == 3 * words
     assert all(touched) and parallel and early and overlaps
     assert counts == reads, f"made reads {counts}, expected {reads}"
-    # The engines send `beats` writes. Merging those of different cores depends on timing.
-    if COMBINE_WRITES:
-        assert len({address // DC_BYTES for address in memory}) <= ddr_writes <= beats
+    # The engines send `beats` writes. The arbiter can merge those of different pairs of cores, and
+    # how many it merges depends on timing.
+    if MERGE_WRITES and PAIRS > 1:
+        assert len({address // DC_BYTES for address in memory}) <= ddr_writes < beats
     else:
         assert ddr_writes == beats
     cocotb.log.info(
         "%s: %d cycles, %d writes, reads %s", sizes, cycle + 1, ddr_writes, counts
     )
-    return cycle + 1, ddr_writes, len(pair_beats)
+    return cycle + 1
 
 
 async def reset(d):
@@ -331,13 +327,8 @@ async def tc_array(d):
         await tick(d)
     # Each core gets three rows, or four columns when there is a single row.
     # Memory always stalls at random here, so the limits leave about 10%.
-    for size, limit in (((3 * CORES, 3, 97), 950), ((1, 4 * CORES, 128), 410)):
-        cycles, writes, pair_beats = await run(d, [size], 815)
-        check_cycles(cycles, limit, stalls=False)
-        # A pair needs a write for each of its beats unless the arbiter merges them with
-        # those of other pairs. That is only sure to save writes with the default settings.
-        if "cycle_limits" in cocotb.plusargs:
-            assert writes < pair_beats, f"{writes} writes for {pair_beats} pair beats"
+    for size, limit in (((3 * CORES, 3, 97), 1070), ((1, 4 * CORES, 128), 620)):
+        check_cycles(await run(d, [size], 815), limit, stalls=False)
 
 
 # Some cores have nothing to do in the first job. In the others, only the first three cores

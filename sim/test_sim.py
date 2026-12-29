@@ -17,6 +17,7 @@ DEFAULTS = {
     "tile_rows": 64,
     "buffer_banks": 2,
     "combine_writes": 1,
+    "merge_writes": 0,
     "mac_stages": 4,
 }
 
