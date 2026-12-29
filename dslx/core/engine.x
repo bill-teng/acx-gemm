@@ -103,8 +103,8 @@ struct Job {
     // From the Share of the columns. Every engine has a tile left while fewer than `least` of this
     // engine's columns are done, and after that only the first `more` engines.
     least: u32, more: u32,
-    int8: bool,  // C is MXINT8, not FP24
-    c_row_step: u64, sc_row_step: u64,  // To the next row of C, and of its scales
+    int8: bool,
+    c_row_step: u64, sc_row_step: u64,
 }
 
 // Where the writes of C or of its scales are: the address of this tile's first row, and of this row.
@@ -536,7 +536,6 @@ fn gather(s: State, word: u24, scale: u8) -> Beat {
     bytes | ((mxint8::to_int8(word, scale) as Beat) << (s.word.column ++ u3:0))
 }
 
-// The write that the word of C at `s.word` makes now.
 fn next_write(s: State, word: u24, scale: u8, bytes: Beat) -> Write {
     if !s.job.int8 {
         write_beat(s.c_word, s.second, word)
@@ -1091,7 +1090,6 @@ fn test_writes_an_mxint8_block_and_then_its_scale() {
         ..zero!<State>()
     };
     let nothing = zero!<MasterIn>();
-    // 1.0 and -1.0 do not write.
     let (s, bus) = mxint8_step(s, nothing, u24:0x3f8000);
     assert_eq((bus.awvalid, bus.wvalid), (false, false));
     let (s, bus) = mxint8_step(s, nothing, u24:0xbf8000);

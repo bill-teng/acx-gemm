@@ -324,7 +324,7 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int, int | None]
             "state_read_decode": (shapes(1)["linear.state_read"], True, FP24, 839),
             "weights_proj": (shapes(1)["indexer.weights_proj"], True, FP24, 5431),
             "tiles": ((67, 33, 1057), False, FP24, 95398),
-            # One block of K, so that C takes longer to write than to compute
+            # C takes longer to write than to compute.
             "mxint8_writes": ((64, 128, 32), False, MXINT8, 10581),
         }
     rows = int(cocotb.plusargs["rows"])
@@ -363,7 +363,15 @@ async def sequence_without_reset(d):
         await execute(d, (1, 1, 32), True, True, fault)
         await execute(d, (5, 40, 1057), False, True, fault, latency=SLOW_MEMORY)
         # Slow responses, so a write can fail while the bytes of a later row are gathered.
-        await execute(d, (5, 40, 65), False, True, fault, outputs=(MXINT8,))
+        await execute(
+            d,
+            (5, 40, 65),
+            False,
+            True,
+            fault,
+            latency=SLOW_MEMORY,
+            outputs=(MXINT8,),
+        )
     for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
         size, decode, _, _ = FULL_CASES[case]
         for stalls in (False, True):

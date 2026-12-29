@@ -64,7 +64,6 @@ pub fn round_fp32(word: u32, scale: u8) -> u8 {
     }
 }
 
-// round_fp32 of an FP24 word.
 pub fn to_int8(word: u24, scale: u8) -> u8 {
     round_fp32(widen(word as u32, Format::FP24), scale)
 }

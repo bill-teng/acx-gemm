@@ -36,7 +36,6 @@ class Format:
         return 1 << self.fraction_bits
 
     def word(self, rng: random.Random, exponent: int, fraction: int | None = None):
-        """A word of either sign with this exponent field."""
         if fraction is None:
             fraction = rng.randrange(self.hidden)
         sign = rng.getrandbits(1) << (self.width - 1)
@@ -211,6 +210,5 @@ async def compare(dut):
                 exponents.append(exponent)
                 got.append(byte)
             context = (name, i, scale, [hex(word) for word in block])
-            # The hardware takes the largest of these as the scale.
             assert max(exponents) == scale, (context, exponents)
             assert got == want, (context, got, want)
