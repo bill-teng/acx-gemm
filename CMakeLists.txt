@@ -67,7 +67,7 @@ endfunction()
 compile_mac("${rtl}" mac)
 add_custom_target(mac ALL DEPENDS "${rtl}/mac.sv")
 add_test(NAME arithmetic COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mac.x")
-xls_compile(SOURCE dslx/math/mxint8.x OUTPUT "${rtl}/mxint8.sv" TOP to_int8)
+xls_compile(SOURCE dslx/math/mxint8.x OUTPUT "${rtl}/mxint8.sv" TOP convert)
 add_custom_target(mxint8 ALL DEPENDS "${rtl}/mxint8.sv")
 add_test(NAME conversion COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mxint8.x")
 add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
