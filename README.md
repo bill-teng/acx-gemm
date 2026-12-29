@@ -108,7 +108,7 @@ GDDR6 holds only the B weight bytes. Everything else is in DDR4.
 
 The arbiter broadcasts the reads that several TCs share. It waits until every TC that needs a line has asked for it, reads it once, and sends it to all of them. All TCs share the descriptors. When a job is split by columns, as in single-row decode, they also share A and its scales. A TC that fails drops out, so the others can finish the queue.
 
-Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm` with a toggle handshake. The 400 MHz interface specification does not establish a fabric clock rate.
+Supply board-mapped GDDR6 addresses for B. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm`. A toggle hands each MAC to `mlp_clk`, and a queue of 16 results brings them back. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 
@@ -213,7 +213,7 @@ The port simulation gives each port its own memory bank. The ports divide each j
 
 The exported clocked MAC is an XLS behavioral implementation. The synthesis scripts target the device and allow inspection of inferred resources. The XLS ASAP7 delay model partitions logic into stages and supplies no FPGA timing guarantee.
 
-To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `mac` with the same pins as `build/clocked/mac.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. A new input can arrive on every second `mlp_clk` cycle, before earlier outputs, so the model must be pipelined and return its outputs in order. Up to 16 can be in flight. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
+To replay tests with a vendor model, supply a self-contained Verilator-compatible file defining `mac` with the same pins as `build/clocked/mac.sv`. Accept one input on each `in_valid` pulse, then return a single `out_valid` pulse and FP24 `out` at least one cycle later. A new input can arrive on every second `mlp_clk` cycle, before earlier outputs, so the model must be pipelined and return its outputs in order. Its latency may vary from one input to the next. Up to 16 can be in flight. The adapter must implement both the scaled dot and FP24 addition and handle reset. Use the vendor installation to resolve any encrypted library dependencies before simulation.
 
 ```sh
 cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DVENDOR_MAC=/absolute/path/to/mac.sv

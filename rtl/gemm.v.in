@@ -132,32 +132,28 @@
   wire [23:0] mac_out;
   mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
     .a(a), .b(b), .sa(sa), .sb(sb), .acc(acc), .out(mac_out));
-  reg resp_toggle;
-  reg [23:0] resp_data;
+  // Results can come on consecutive mlp_clk cycles, faster than clk takes them, so they queue. The
+  // engine has at most 16 MACs in flight, so the queue never overflows.
+  reg [23:0] results [0:15];
+  reg [4:0] written, written_clk, taken;
   always @(posedge mlp_clk) begin
-    if (rst) begin
-      resp_toggle <= 1'b0;
-      resp_data <= 24'b0;
-    end else if (mac_out_valid) begin
-      resp_toggle <= ~resp_toggle;
-      resp_data <= mac_out;
+    if (rst) written <= 5'b0;
+    else if (mac_out_valid) begin
+      results[written[3:0]] <= mac_out;
+      written <= written + 5'd1;
     end
   end
-  reg resp_clk_d1, resp_clk_d2;
-  reg [23:0] resp_data_clk;
   always @(posedge clk) begin
     if (rst) begin
-      resp_clk_d1 <= 1'b0;
-      resp_clk_d2 <= 1'b0;
-      resp_data_clk <= 24'b0;
+      written_clk <= 5'b0;
+      taken <= 5'b0;
     end else begin
-      resp_clk_d1 <= resp_toggle;
-      resp_clk_d2 <= resp_clk_d1;
-      resp_data_clk <= resp_data;
+      written_clk <= written;
+      if (result_valid) taken <= taken + 5'd1;
     end
   end
-  assign result_valid = resp_clk_d1 ^ resp_clk_d2;
-  assign result = resp_data_clk;
+  assign result_valid = written_clk != taken;
+  assign result = results[taken[3:0]];
 `else
   reg issued;
   always @(posedge clk) issued <= issue && !rst;
