@@ -59,9 +59,9 @@ A descriptor programs a kernel at runtime. The host writes descriptors to a queu
 | 0x10 | u32 `k` | Columns of A and rows of B |
 | 0x14 | u32 `reserved` | 0 |
 | 0x18 | u64 `a_base` | DDR4 offset of A |
-| 0x20 | u64 `b_base` | GDDR6 address of B |
+| 0x20 | u64 `b_base` | Offset of B in every GDDR6 channel |
 | 0x28 | u64 `sa_base` | DDR4 offset of the A scales |
-| 0x30 | u64 `sb_base` | GDDR6 address of the B scales |
+| 0x30 | u64 `sb_base` | Offset of the B scales in every GDDR6 channel |
 | 0x38 | u64 `c_base` | DDR4 offset of C |
 
 [Command and memory layout](#command-and-memory-layout) describes the operands. Queue one descriptor for each whole job. The hardware divides the job across however many engines the array was built with.
@@ -104,13 +104,23 @@ Each core has one MAC. [A design for 8 MACs per core](docs/eight-mac-core.md) is
 
 GDDR6 holds B and its scales, in separate arrays at b_base and sb_base. Everything else is in DDR4.
 
+GDDR6 has 16 channels, and TCs 2c and 2c + 1 read only from channel c. The host must store each column of B, and its scales, in the channel of the TC that uses it:
+
+```
+first(i) = i * (N / 32) + min(i, N % 32)    whole-number division
+channel c holds columns first(2c) to first(2c + 2) - 1, in order
+address  = control_id[c] << 33 | (b_base + (column - first(2c)) * stride)
+```
+
+The scales follow the same rule with sb_base and their own stride. Both bases are the same in every channel, and both must be below 1 GB, the size of a channel. The control IDs of channels 0 to 15 are 12, 13, 4, 5, 0, 1, 8, 9, 15, 14, 7, 6, 3, 2, 11 and 10 ([UG091 v3.2, p. 28](https://achronix.com/sites/default/files/docs/Speedster7t_GDDR6_User_Guide_UG091_3.pdf)). The placement depends on N, and on the number of TCs if the build has fewer than 32.
+
 [UG096, pp. 36–37](https://www.achronix.com/sites/default/files/docs/Speedster7t_DDR_User_Guide_UG096_1.pdf#page=36) describes the direct DDR4 port. [UG089, p. 15](https://www.achronix.com/sites/default/files/docs/Speedster7t_2D_Network_on_Chip_User_Guide_UG089_0.pdf#page=15) describes the horizontal NAPs. The [VP815 brief, p. 3](https://www.achronix.com/sites/default/files/docs/VectorPath_815_Accelerator_Card_Bittware_PB998_0.pdf#page=3) lists onboard DDR4 and GDDR6.
 
 [The pair router](dslx/core/fabric.x) splits a two-beat weight request into two parallel 256-bit reads. It forwards responses in K order. A single beat, such as the scales of a column, uses the first reader. Each TC keeps up to 64 weight reads in flight. In front of the router, each reader has a buffer of 64 beats, so it never refuses data and never waits for the other reader. Each pair of TCs shares one internal client of [the DDR4 arbiter](dslx/core/ddr4_arbiter.x), with two buffers of one 64-byte line each, so one line can arrive while the other goes to the TCs. The arbiter rotates among 16 internal clients and keeps up to 64 reads and 64 writes in flight. Every DDR4 read covers one 64-byte line at most.
 
-The arbiter broadcasts the reads that several TCs share. It waits until every TC that needs a line has asked for it, reads it once, and sends it to all of them. All TCs share the descriptors. When a job is split by columns, as in single-row decode, they also share A and its scales. A TC that fails drops out, so the others can finish the queue.
+The arbiter broadcasts the reads that several TCs share. It waits until every TC that needs a line has asked for it, reads it once, and sends it to all of them. All TCs share the descriptors, A and its scales. A TC that fails drops out, so the others can finish the queue.
 
-Supply board-mapped GDDR6 addresses for B and its scales. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm`. A toggle hands each MAC to `mlp_clk`, and a queue of 16 results brings them back. The 400 MHz interface specification does not establish a fabric clock rate.
+The array puts the control ID of the channel into every GDDR6 address. The NoC routing, memory controller configuration, pin bindings, and board-level clock crossings belong to the board shell. The clocked GEMM design uses a dual-clock 2:1 architecture: `mlp_clk` runs the MACs (`mac`) at 600 MHz while `clk` runs the fabric logic (`engine`, `fabric`, `ddr4_arbiter`, and AXI4 interfaces) at half speed (300 MHz), bridged inside `gemm`. A toggle hands each MAC to `mlp_clk`, and a queue of 16 results brings them back. The 400 MHz interface specification does not establish a fabric clock rate.
 
 ## Reproduce the run
 
@@ -194,11 +204,11 @@ Each beat of A is read once per 16 columns. The buffers are written as synchrono
 
 In the separate baseline build, each of the four engines has its own 256-bit AXI4 master. Change the count with `cmake -G Ninja -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python" -DAXI_PORTS=4` and rebuild. Array ports concatenate engine 0 into the least significant bits. All AXI/command ports share rising-edge `clk` (300 MHz target) and synchronous active-high `rst`, while the MACs run on `mlp_clk` (600 MHz target, 2× `clk`). Reset the memory peer too if abandoning in-flight transactions.
 
-The engines of an array share one queue of [descriptors](#descriptors). Raise `start` while `ready` is high, with the queue's 64-byte-aligned address on `queue_base` and the number of descriptors on `count`. Every engine reads each descriptor as one two-beat burst and computes its own share of the job. With E engines, engine i takes rows i, i + E, i + 2E and so on. If M is less than both E and N, the engines take columns that way instead. E comes from the build and need not be a power of two.
+The engines of an array share one queue of [descriptors](#descriptors). Raise `start` while `ready` is high, with the queue's 64-byte-aligned address on `queue_base` and the number of descriptors on `count`. Every engine reads each descriptor as one two-beat burst and computes its own share of the job. Each engine takes a run of neighbouring columns and all rows, and the first N % E of the E engines take one column more. With fewer columns than engines, some engines have nothing to do. E comes from the build and need not be a power of two.
 
 Each engine runs the queue in order but does not wait for the others between jobs, so a job must not read what another job in the queue writes. `done` rises when every engine has finished. A `gemm` used on its own needs `all_done` tied high.
 
-An engine stops at its first failure. The others finish the queue, then `done` rises with `error`. The engines reject a zero `count`, a misaligned queue, an unknown `kernel`, a `decode` above 1, a nonzero `reserved` field, a zero dimension and a base that is not 32-byte aligned. Failed AXI responses are also errors. Results of earlier descriptors and partial writes can remain after an error. Wait for `ready` before the next `start`. Allocate disjoint ranges and prevent address overflow.
+An engine stops at its first failure. The others finish the queue, then `done` rises with `error`. The engines reject a zero `count`, a misaligned queue, an unknown `kernel`, a `decode` above 1, a nonzero `reserved` field, a zero dimension and a base that is not 32-byte aligned. Those of `tc32` also reject a DDR4 offset of 2^40 or more, and a b_base or sb_base of 1 GB or more. Failed AXI responses are also errors. Results of earlier descriptors and partial writes can remain after an error. Wait for `ready` before the next `start`. Allocate disjoint ranges and prevent address overflow.
 
 | Base | Storage order | Stride in bytes |
 |---|---|---|

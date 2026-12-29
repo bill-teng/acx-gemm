@@ -6,8 +6,8 @@
 namespace acx {
 
 // One job, laid out exactly as the engine reads it from memory. A queue is an array of these
-// at a 64-byte-aligned DDR4 offset. b_base and sb_base are GDDR6 addresses, the others are DDR4
-// offsets.
+// at a 64-byte-aligned DDR4 offset. b_base and sb_base are offsets in every GDDR6 channel, the
+// others are DDR4 offsets. README.md says which channel holds which columns of B.
 struct alignas(64) gemm_descriptor {
   uint32_t kernel = 1;  // Tells kernels apart. Zeroed memory is never a valid descriptor.
   uint32_t decode = 0;  // 0 or 1. The engine runs both the same way.
