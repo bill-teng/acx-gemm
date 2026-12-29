@@ -164,16 +164,21 @@ A buffer holds one partial sum for each output of the tile. A sum adds its block
 | Activations | 1 row × 32 beats, and its scales | Fills with the next row |
 | Partial sums | `TILE_ROWS` × 16 FP24 values | Is written to C |
 
-Two CMake options set the size of the buffers:
+Two CMake options set the size of the buffers, and a third sets how C is written:
 
 | Option | Default | Effect |
 |---|---|---|
 | `TILE_ROWS` | 64 | Rows of A that use the weights before they are replaced, from 1 to 64. Each weight is read once per `TILE_ROWS` rows. Fewer rows need a smaller buffer of partial sums |
 | `BUFFER_BANKS` | 2 | 2 turns on double buffering. 1 halves the buffers, but the MAC then waits while they fill and while C is written |
+| `COMBINE_WRITES` | 1 | 1 merges values of C that are next to each other into one write. 0 writes each value on its own |
 
 For example, `tox -e sim -- -DTILE_ROWS=16 -DBUFFER_BANKS=1` builds and tests a smaller engine. The results are the same with every setting. `BUFFER_BANKS` also sets the number of line buffers in the pair router.
 
-Each beat of A is read once per 16 columns. The buffers are written as synchronous RAMs in [gemm.v.in](rtl/gemm.v.in). Their mapping to block RAM has not been checked in synthesis.
+Each beat of A is read once per 16 columns.
+
+An engine writes the sums of a tile row by row. It packs each value into the beat that goes on the bus next, and keeps the beat open while the next value of the tile belongs in it too. A value that crosses a beat boundary is split between two beats. A beat never waits for the next tile. Each port of an array writes its own values, so values that are next to each other in C but come from different engines are separate writes.
+
+The buffers are written as synchronous RAMs in [gemm.v.in](rtl/gemm.v.in). Their mapping to block RAM has not been checked in synthesis.
 
 ## Command and memory layout
 
@@ -193,7 +198,7 @@ An engine stops at its first failure. The others finish the queue, then `done` r
 | sb_base | B scales per column | 32 × ceil(K / 1024) |
 | c_base | C rows, little-endian FP24 | 3 × N |
 
-Pad the final K block with zeros and allocate through the last aligned output beat. Writes use byte strobes. AXI uses one beat per write, with ID zero, and one or two beats per read. A read never crosses a 64-byte line. The three bits of its ID are the bank it fills, whether it reads scales, and whether they are for B. Reads with different IDs can finish in any order. The testbench models transactional memory with randomized backpressure. It does not model shared NoC contention or DRAM bank timing.
+Pad the final K block with zeros and allocate through the last aligned output beat. Writes use byte strobes. AXI uses one beat per write, which can hold several values of C, with ID zero, and one or two beats per read. A read never crosses a 64-byte line. The three bits of its ID are the bank it fills, whether it reads scales, and whether they are for B. Reads with different IDs can finish in any order. The testbench models transactional memory with randomized backpressure. It does not model shared NoC contention or DRAM bank timing.
 
 ## Verification and coverage
 
@@ -205,7 +210,7 @@ python -m pytest sim/test_sim.py::test_clocked --op indexer.weights_proj --rows 
 
 After a build, and with both environments active, this command checks every output on a chosen shape. `--op all` requests full runs for the complete inventory and can take a very long time. Add `--build-dir` to use a build folder other than `build`. The smoke simulation also runs a deliberate mismatch and passes only if the check catches it. Add `-s` to print the cycles and bytes of each request.
 
-The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, `TILE_ROWS` and `BUFFER_BANKS`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
+The GEMM and TC simulations also check the exact number of bytes or beats moved. Cycle limits are the counts measured when they were set, plus about 10% for TC32, so a slower engine fails. They apply to the clocked engine, the four-port array and TC32 with the default `MAC_STAGES`, `TILE_ROWS`, `BUFFER_BANKS` and `COMBINE_WRITES`, and are off for other settings and for vendor MACs. If a slowdown is intended, update the limits in [check_gemm.py](sim/check_gemm.py), [check_gemm_array.py](sim/check_gemm_array.py) or [check_tc.py](sim/check_tc.py).
 
 The port simulation gives each port its own memory bank. The ports divide each job themselves and write one shared C, which is checked in full. The four-port array in `build/handoff` is a separate comparison baseline. AXI_PORTS changes only that baseline. No maximum-throughput claim is made.
 

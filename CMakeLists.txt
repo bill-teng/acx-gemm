@@ -21,10 +21,15 @@ set_property(CACHE BUFFER_BANKS PROPERTY STRINGS 1 2)
 if(NOT BUFFER_BANKS MATCHES "^[12]$")
   message(FATAL_ERROR "BUFFER_BANKS must be 1 or 2")
 endif()
+set(COMBINE_WRITES 1 CACHE STRING "1 merges values of C that are next to each other into one write")
+set_property(CACHE COMBINE_WRITES PROPERTY STRINGS 0 1)
+if(NOT COMBINE_WRITES MATCHES "^[01]$")
+  message(FATAL_ERROR "COMBINE_WRITES must be 0 or 1")
+endif()
 set(MAC_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
 # The simulations read these to know what traffic and speed to expect.
 file(CONFIGURE OUTPUT settings.json CONTENT [[
-{"num_tc": @NUM_TC@, "tile_rows": @TILE_ROWS@, "buffer_banks": @BUFFER_BANKS@, "mac_stages": @MAC_STAGES@}
+{"num_tc": @NUM_TC@, "tile_rows": @TILE_ROWS@, "buffer_banks": @BUFFER_BANKS@, "combine_writes": @COMBINE_WRITES@, "mac_stages": @MAC_STAGES@}
 ]] @ONLY)
 set(SIM "verilator" CACHE STRING "cocotb simulator for every simulation target")
 include(cmake/CPM.cmake)

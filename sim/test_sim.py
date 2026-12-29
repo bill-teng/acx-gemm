@@ -12,7 +12,13 @@ import pytest
 from cocotb_tools.runner import get_runner
 
 # The settings that the cycle limits were measured with
-DEFAULTS = {"num_tc": 32, "tile_rows": 64, "buffer_banks": 2, "mac_stages": 4}
+DEFAULTS = {
+    "num_tc": 32,
+    "tile_rows": 64,
+    "buffer_banks": 2,
+    "combine_writes": 1,
+    "mac_stages": 4,
+}
 
 
 def settings(build: Path) -> dict[str, int]:
@@ -49,7 +55,13 @@ def run(
 
 
 def cycle_limits(
-    build: Path, names: Sequence[str] = ("tile_rows", "buffer_banks", "mac_stages")
+    build: Path,
+    names: Sequence[str] = (
+        "tile_rows",
+        "buffer_banks",
+        "combine_writes",
+        "mac_stages",
+    ),
 ) -> list[str]:
     """Turn on the cycle limits if these settings have their default values."""
     values = settings(build)
