@@ -20,6 +20,7 @@ commands = [
 # aislop scan of files changed since HEAD. The agent Stop hooks also run this.
 [env.aislop]
 package = "skip"
+deps = ["cppcheck==1.5.3"]  # Without it, aislop skips its C++ checks.
 allowlist_externals = ["aislop"]
 set_env = { AISLOP_NO_TELEMETRY = "1" }
 commands = [["aislop", "ci", "--changes", "--human"]]
