@@ -1,4 +1,5 @@
-// MXINT8 blocks are little-endian. FP24 has one sign, eight exponent and 15 fraction bits.
+// FP24 has one sign, eight exponent and 15 fraction bits. This is the part of the MAC that
+// no Achronix macro does. rtl/mac.v.in connects it between the MLP72 macros.
 const QNAN = u24:0x7fc000;
 const INF = u24:0x7f8000;
 
@@ -22,40 +23,12 @@ fn pack(sign: u1, magnitude: u21, exp20: s11) -> u24 {
     }
 }
 
-fn fp24_add(x: u24, y: u24) -> u24 {
-    let (hi, lo) = if (x as u23) >= (y as u23) { (x, y) } else { (y, x) };
-    let hi_exp = (hi >> u32:15) as u8;
-    let lo_exp = (lo >> u32:15) as u8;
-    let sign = (hi >> u32:23) as u1;
-    let subtract = sign != ((lo >> u32:23) as u1);
-
-    // Retain guard, round and sticky bits during alignment. For large
-    // differences the smaller operand contributes only a sticky bit.
-    let a = u2:1 ++ (hi as u15) ++ u3:0;
-    let b = u2:1 ++ (lo as u15) ++ u3:0;
-    let gap = hi_exp - lo_exp;
-    let shifted = b >> gap;
-    let sticky = (shifted << gap) != b;
-    let aligned = shifted | (sticky as u20);
-    let mag = if subtract { a - aligned } else { a + aligned };
-
-    if (hi as u23) > (INF as u23) || (subtract && lo_exp == u8:255) {
-        QNAN
-    } else if hi_exp == u8:0 {
-        u24:0
-    } else if hi_exp == u8:255 || lo_exp == u8:0 {
-        hi
-    } else {
-        pack(sign, mag as u21, (hi_exp as s11) + s11:2)
-    }
-}
-
-pub fn mac(a: uN[256], b: uN[256], sa: u8, sb: u8, acc: u24) -> u24 {
-    let sum = for (i, partial): (u32, s21) in u32:0..u32:32 {
-        let x = (a >> (i * u32:8)) as s8;
-        let y = (b >> (i * u32:8)) as s8;
-        let product = (x as s16) * (y as s16);
-        partial + (product as s21)
+// dots holds the signed dot products of four 8-byte groups, 19 bits each. Returns the two
+// ACX_FP_ADD operands, then bypass and special. That macro has no NaN, so special replaces
+// its sum when either operand has exponent 255.
+pub fn mac_fabric(dots: uN[76], sa: u8, sb: u8, acc: u24) -> (u24, u24, u1, u24) {
+    let sum = for (i, partial): (u32, s21) in u32:0..u32:4 {
+        partial + (((dots >> (i * u32:19)) as s19) as s21)
     }(s21:0);
     let sign = sum < s21:0;
     let mag = if sign { -sum } else { sum };
@@ -66,29 +39,46 @@ pub fn mac(a: uN[256], b: uN[256], sa: u8, sb: u8, acc: u24) -> u24 {
     } else {
         pack(sign, mag as u21, exp20)
     };
-    fp24_add(block, acc)
+    let block_max = (block >> u32:15) as u8 == u8:255;
+    let acc_max = (acc >> u32:15) as u8 == u8:255;
+    let opposite = block_max && acc_max && ((block ^ acc) >> u32:23) as u1;
+    let special = if (block as u23) > (INF as u23) || (acc as u23) > (INF as u23) || opposite {
+        QNAN
+    } else if block_max {
+        block
+    } else {
+        acc
+    };
+    (block, acc, block_max || acc_max, special)
+}
+
+// Four equal dot products.
+fn quad(dot: s19) -> uN[76] {
+    let group = dot as uN[19];
+    group ++ group ++ group ++ group
 }
 
 #[test]
-fn mac_test() {
-    let ones = uN[256]:0x4040404040404040404040404040404040404040404040404040404040404040;
-    let neg = ones << u32:1;
-    assert_eq(mac(ones, ones, u8:127, u8:127, u24:0), u24:0x420000);
-    assert_eq(mac(neg, neg, u8:127, u8:127, u24:0), u24:0x430000);
-    assert_eq(mac(neg, ones, u8:127, u8:127, u24:0x428000), u24:0);
-    // 1 + 2^-16 and (1 + 2^-15) + 2^-16 select opposite tie directions.
-    let one = uN[256]:64;
-    assert_eq(mac(one, one, u8:111, u8:127, u24:0x3f8000), u24:0x3f8000);
-    assert_eq(mac(one, one, u8:111, u8:127, u24:0x3f8001), u24:0x3f8002);
-    // A dot of 65537 rounds to 65536. Adding 1 ties again. A fused
-    // implementation would incorrectly return 65538.
-    let five = uN[256]:0x0180808080;
-    assert_eq(mac(five, five, u8:133, u8:133, u24:0x3f8000), u24:0x478000);
-    assert_eq(mac(five, uN[256]:0x0380808080, u8:133, u8:133, u24:0), u24:0x478002);
-    // One unit in the lowest place survives near cancellation.
-    assert_eq(mac(one, one, u8:127, u8:127, u24:0xbf8001), u24:0xb80000);
-    assert_eq(mac(one, one, u8:0, u8:127, u24:0), u24:0);
-    assert_eq(mac(one, one, u8:254, u8:128, u24:0), INF);
-    assert_eq(mac(one, one, u8:254, u8:128, u24:0xff8000), QNAN);
-    assert_eq(mac(one, one, u8:255, u8:127, u24:0), QNAN)
+fn block_test() {
+    // 32 products of 64 * 64, -128 * -128 and -128 * 64.
+    assert_eq(mac_fabric(quad(s19:32768), u8:127, u8:127, u24:0), (u24:0x420000, u24:0, u1:0, u24:0));
+    assert_eq(mac_fabric(quad(s19:131072), u8:127, u8:127, u24:0).0, u24:0x430000);
+    assert_eq(mac_fabric(quad(s19:-65536), u8:127, u8:127, u24:0).0, u24:0xc28000);
+    // Both 65537 and 65539 are ties, which go to opposite directions.
+    assert_eq(mac_fabric(uN[76]:65537, u8:133, u8:133, u24:0).0, u24:0x478000);
+    assert_eq(mac_fabric(uN[76]:65539, u8:133, u8:133, u24:0).0, u24:0x478002);
+    assert_eq(mac_fabric(uN[76]:4096, u8:0, u8:127, u24:0).0, u24:0)
+}
+
+#[test]
+fn special_test() {
+    let dots = uN[76]:4096;
+    assert_eq(mac_fabric(dots, u8:254, u8:128, u24:0), (INF, u24:0, u1:1, INF));
+    assert_eq(mac_fabric(dots, u8:254, u8:128, INF).3, INF);
+    assert_eq(mac_fabric(dots, u8:254, u8:128, u24:0xff8000).3, QNAN);
+    assert_eq(mac_fabric(dots, u8:255, u8:127, u24:0), (QNAN, u24:0, u1:1, QNAN));
+    assert_eq(mac_fabric(dots, u8:127, u8:255, INF).3, QNAN);
+    assert_eq(mac_fabric(dots, u8:127, u8:127, u24:0xff8000).2, u1:1);
+    assert_eq(mac_fabric(dots, u8:127, u8:127, u24:0xff8000).3, u24:0xff8000);
+    assert_eq(mac_fabric(dots, u8:127, u8:127, u24:0x7f8001).3, QNAN)
 }

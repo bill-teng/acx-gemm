@@ -1,6 +1,7 @@
 // AXI4 signals between a master and memory, named as on the bus. Sizes and other fixed fields are
-// tied off in Verilog. The bits of a read's ID are the bank it fills, whether it reads scales, and
-// whether they are for the weights. Every write is a single beat.
+// tied off in Verilog. The low bit of a read's ID tells whether it is for B. The others are the bank
+// it fills and whether it reads scales if it is for A, and the Reader that has it if it is for B.
+// Every write is a single beat.
 
 pub struct MasterIn {
     arready: bool,
@@ -27,6 +28,20 @@ pub struct MasterOut {
     wdata: uN[256],
     wstrb: u32,
     bready: bool,
+}
+
+// The signals of a TC's reader of B. Its data goes straight to the buffers, and all reads have ID 0.
+pub struct ReaderIn {
+    arready: bool,
+    rvalid: bool,
+    rresp: u2,
+    rlast: bool,
+}
+
+pub struct ReaderOut {
+    arvalid: bool,
+    araddr: u64,
+    arlen: u8,
 }
 
 // Several TCs can make the same read, which DDR4 then serves once. TCs that share reads make them

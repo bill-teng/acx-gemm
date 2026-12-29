@@ -8,7 +8,10 @@ endif()
 
 set(SIM_BUILD_ARGS "" CACHE STRING "Extra arguments for every simulator build (;-separated)")
 set(SIM_EXTRA_SOURCES "" CACHE STRING "Extra HDL sources for every simulator build (;-separated)")
-set(SIM_INCLUDE_DIRS "" CACHE STRING "Include directories for every simulator build (;-separated)")
+# The default holds stand-ins for the Achronix files that rtl/mac.v.in includes. Set it to
+# <ACE>/libraries to simulate with Achronix's own.
+set(SIM_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/sim/acx" CACHE STRING
+  "Include directories for every simulator build (;-separated)")
 set(WAVES OFF CACHE BOOL "Record a waveform trace of each simulation")
 
 cmake_path(GET Python3_EXECUTABLE PARENT_PATH _SIM_PYTHON_DIR)
@@ -84,6 +87,13 @@ function(add_sim)
     list(APPEND all_includes "${directory}")
   endforeach()
 
+  set(headers "")
+  foreach(directory IN LISTS all_includes)
+    file(GLOB_RECURSE found CONFIGURE_DEPENDS
+      "${directory}/*.v" "${directory}/*.vh" "${directory}/*.sv" "${directory}/*.svh")
+    list(APPEND headers ${found})
+  endforeach()
+
   # Verilator writes source paths into its generated makefile unquoted, so
   # stage into a space-free /tmp directory whenever any path contains a space.
   set(staged FALSE)
@@ -107,10 +117,22 @@ function(add_sim)
       list(APPEND stage_cmds COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${source}" "${target}")
       list(APPEND staged_sources "${target}")
     endforeach()
+    set(staged_includes "")
+    foreach(directory IN LISTS all_includes)
+      if(directory MATCHES " ")
+        # A symlink is not enough, because Verilator writes the path that it resolves to.
+        list(LENGTH staged_includes index)
+        set(target "${build_dir}/include${index}")
+        list(APPEND stage_cmds COMMAND "${CMAKE_COMMAND}" -E copy_directory "${directory}" "${target}")
+        set(directory "${target}")
+      endif()
+      list(APPEND staged_includes "${directory}")
+    endforeach()
   else()
     set(build_dir "${raw_build_dir}")
     list(APPEND stage_cmds COMMAND "${CMAKE_COMMAND}" -E make_directory "${build_dir}")
     set(staged_sources ${all_sources})
+    set(staged_includes ${all_includes})
   endif()
 
   if(S_WAVES OR WAVES)
@@ -128,7 +150,7 @@ function(add_sim)
   _sim_json_str(results_json "${rtl_dir}/${S_TOP}.xml")
   _sim_json_array(sources_json ${staged_sources})
   _sim_json_array(build_args_json ${build_args})
-  _sim_json_array(includes_json ${all_includes})
+  _sim_json_array(includes_json ${staged_includes})
 
   set(manifest "{}")
   string(JSON manifest SET "${manifest}" "name" ${name_json})
@@ -152,7 +174,7 @@ function(add_sim)
       "${Python3_EXECUTABLE}" -c "${_SIM_BUILD_PY}" "${cfg_path}"
     COMMAND "${CMAKE_COMMAND}" -E copy "${cfg_path}" "${manifest_path}"
     COMMAND "${CMAKE_COMMAND}" -E touch "${build_dir}/.stamp"
-    DEPENDS ${S_SOURCES} ${SIM_EXTRA_SOURCES} ${S_DEPENDS}
+    DEPENDS ${S_SOURCES} ${SIM_EXTRA_SOURCES} ${S_DEPENDS} ${headers}
       "${cfg_path}" "${CMAKE_SOURCE_DIR}/cmake/Sim.cmake"
     COMMENT "Building ${SIM} simulation (${S_NAME})"
     VERBATIM)

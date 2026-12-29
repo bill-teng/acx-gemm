@@ -10,7 +10,9 @@ from memory import BEAT_BYTES, DESCRIPTOR_BYTES, QUEUE, Memory, serve, tick
 
 from reference import gemm, quantize
 
-STALL_SLOWDOWN = 1.65
+# With stalls, the memory picks an ID at random for every beat. So the weights that the MAC needs
+# share the port with those of the next bank.
+STALL_SLOWDOWN = 1.8
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
@@ -79,9 +81,10 @@ def shapes(m: int) -> dict[str, tuple[int, int, int]]:
 
 def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
     """Rows and columns of C that one engine of an array computes."""
-    if m >= engines or m >= n:
-        return range(engine, m, engines), range(n)
-    return range(m), range(engine, n, engines)
+    # Neighbouring columns. The first n % engines engines have one more.
+    least, more = divmod(n, engines)
+    first = engine * least + min(engine, more)
+    return range(m), range(first, first + least + (engine < more))
 
 
 def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, int]:
@@ -287,12 +290,12 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
     selected = cocotb.plusargs.get("op")
     if not selected:
         return {
-            "tail": ((3, 11, 97), False, 246),
-            "scale_boundary": ((1, 3, 1057), True, 353),
-            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1162),
-            "state_read_decode": (shapes(1)["linear.state_read"], True, 775),
-            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5031),
-            "tiles": ((67, 18, 1057), False, 51112),
+            "tail": ((3, 11, 97), False, 249),
+            "scale_boundary": ((1, 3, 1057), True, 461),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1165),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, 778),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5034),
+            "tiles": ((67, 18, 1057), False, 58036),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {

@@ -1,0 +1,100 @@
+@MAC_DEFINES@`include "speedster7t/common/acx_integer.sv"
+`include "speedster7t/common/acx_floating_point.sv"
+
+// The MAC of the README's arithmetic contract. Four ACX_INT_MULT_ADD macros compute the dot
+// products, the XLS module mac_fabric scales their sum, and one ACX_FP_ADD accumulates.
+module @MAC_MODULE@ (
+`ifdef MAC_CLOCKED
+    input wire clk,
+    input wire rst,
+    input wire in_valid,
+    output reg out_valid,
+`endif
+    input wire [255:0] a,
+    input wire [255:0] b,
+    input wire [7:0] sa,
+    input wire [7:0] sb,
+    input wire [23:0] acc,
+    output logic [23:0] out
+);
+`ifdef MAC_CLOCKED
+  // UG086 says that the maximum speed needs every macro register.
+  localparam integer IN_REG = 1, MULT_PIPE = 2, ADD_PIPE = 5;
+  wire macro_clk = clk;
+`else
+  localparam integer IN_REG = 0, MULT_PIPE = 0, ADD_PIPE = 0;
+  wire macro_clk = 1'b0;
+`endif
+
+  wire [75:0] dots;
+  genvar g;
+  generate
+    for (g = 0; g < 4; g = g + 1) begin : dot
+      ACX_INT_MULT_ADD #(.int_size(8), .num_mult(8), .int_unsigned_a(0), .int_unsigned_b(0), .accumulate(0),
+        .in_reg_enable(IN_REG), .pipeline_regs(MULT_PIPE), .dout_size(19)) mult (
+        .i_clk(macro_clk), .i_din_a(a[64*g +: 64]), .i_din_b(b[64*g +: 64]),
+        .i_in_reg_a_ce(1'b1), .i_in_reg_b_ce(1'b1), .i_in_reg_rstn(1'b1),
+        .i_pipeline_ce(1'b1), .i_pipeline_rstn(1'b1), .i_load(1'b0), .o_dout(dots[19*g +: 19]));
+    end
+  endgenerate
+
+  wire [39:0] operands;  // {sa, sb, acc}, in step with dots
+  wire [23:0] block, addend, special, sum;
+  wire bypass;
+  wire [24:0] skipped;  // {bypass, special}, in step with sum
+`ifdef MAC_CLOCKED
+  localparam integer MULT_LATENCY = IN_REG + MULT_PIPE;
+  localparam integer ADD_LATENCY = IN_REG + ADD_PIPE;
+  wire fabric_valid;
+  reg [MULT_LATENCY-1:0] mult_valid;
+  reg [ADD_LATENCY-1:0] add_valid;
+  reg [39:0] operand_delay [0:MULT_LATENCY-1];
+  reg [24:0] skip_delay [0:ADD_LATENCY-1];
+  integer i;
+  // Reset clears the valid bits only.
+  always @(posedge clk) begin
+    operand_delay[0] <= {sa, sb, acc};
+    for (i = 1; i < MULT_LATENCY; i = i + 1) operand_delay[i] <= operand_delay[i-1];
+    skip_delay[0] <= {bypass, special};
+    for (i = 1; i < ADD_LATENCY; i = i + 1) skip_delay[i] <= skip_delay[i-1];
+    if (rst) begin
+      mult_valid <= '0;
+      add_valid <= '0;
+      out_valid <= 1'b0;
+    end else begin
+      mult_valid <= MULT_LATENCY'({mult_valid, in_valid});
+      add_valid <= ADD_LATENCY'({add_valid, fabric_valid});
+      out_valid <= add_valid[ADD_LATENCY-1];
+    end
+  end
+  assign operands = operand_delay[MULT_LATENCY-1];
+  assign skipped = skip_delay[ADD_LATENCY-1];
+`else
+  assign operands = {sa, sb, acc};
+  assign skipped = {bypass, special};
+`endif
+
+  mac_fabric scale(
+`ifdef MAC_CLOCKED
+    .clk(clk), .rst(rst), .in_valid(mult_valid[MULT_LATENCY-1]), .out_valid(fabric_valid),
+`endif
+    .dots(dots), .sa(operands[39:32]), .sb(operands[31:24]), .acc(operands[23:0]),
+    .out({block, addend, bypass, special}));
+
+  ACX_FP_ADD #(.fp_size(24), .fp_exp_size(8), .subtract(0), .accumulate(0),
+    .in_reg_enable(IN_REG), .pipeline_regs(ADD_PIPE)) add (
+    .i_clk(macro_clk), .i_din_a(block), .i_din_b(addend),
+    .i_in_reg_a_ce(1'b1), .i_in_reg_b_ce(1'b1), .i_in_reg_rstn(1'b1),
+    .i_pipeline_ce(1'b1), .i_pipeline_rstn(1'b1), .i_load(1'b0), .o_dout(sum), .o_status());
+
+  // The macro leaves the sign of a zero and the fraction of an infinity to itself.
+  wire [23:0] result = skipped[24] ? skipped[23:0]
+    : sum[22:15] == 8'h00 ? 24'b0
+    : sum[22:15] == 8'hff ? {sum[23], 8'hff, 15'b0}
+    : sum;
+`ifdef MAC_CLOCKED
+  always @(posedge clk) out <= result;
+`else
+  assign out = result;
+`endif
+endmodule

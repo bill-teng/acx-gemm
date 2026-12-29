@@ -21,7 +21,7 @@ set_property(CACHE BUFFER_BANKS PROPERTY STRINGS 1 2)
 if(NOT BUFFER_BANKS MATCHES "^[12]$")
   message(FATAL_ERROR "BUFFER_BANKS must be 1 or 2")
 endif()
-set(MAC_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
+set(MAC_STAGES 2 CACHE STRING "Clocked XLS stages of the MAC logic between the MLP72 macros")
 # The simulations read these to know what traffic and speed to expect.
 file(CONFIGURE OUTPUT settings.json CONTENT [[
 {"num_tc": @NUM_TC@, "tile_rows": @TILE_ROWS@, "buffer_banks": @BUFFER_BANKS@, "mac_stages": @MAC_STAGES@}
@@ -47,7 +47,25 @@ function(dslx file)
   add_custom_target(${top} ALL DEPENDS "${rtl}/${top}.sv")
 endfunction()
 dslx(dslx/smoke.x)
-dslx(dslx/math/mac.x)
+
+# mac.sv is the rtl/mac.v.in wrapper followed by the XLS module, in one file that can be copied
+# alone. MAC_MODULE is the name of the wrapper. Extra arguments go to xls_compile, and
+# PIPELINE_STAGES selects the clocked wrapper.
+function(compile_mac dir MAC_MODULE)
+  set(MAC_DEFINES "")
+  if(ARGN)
+    set(MAC_DEFINES "`define MAC_CLOCKED\n")
+  endif()
+  configure_file(rtl/mac.v.in "${dir}/mac_wrapper.sv" @ONLY)
+  xls_compile(SOURCE dslx/math/mac.x OUTPUT "${dir}/mac_fabric.sv" MODULE mac_fabric ${ARGN})
+  add_custom_command(
+    OUTPUT "${dir}/mac.sv"
+    COMMAND "${CMAKE_COMMAND}" -E cat "${dir}/mac_wrapper.sv" "${dir}/mac_fabric.sv" > "${dir}/mac.sv"
+    DEPENDS "${dir}/mac_wrapper.sv" "${dir}/mac_fabric.sv"
+    VERBATIM)
+endfunction()
+compile_mac("${rtl}" mac)
+add_custom_target(mac ALL DEPENDS "${rtl}/mac.sv")
 add_test(NAME arithmetic COMMAND "${XLS_BIN}/dslx_interpreter_main" "${CMAKE_SOURCE_DIR}/dslx/math/mac.x")
 add_sim(NAME smoke TOP smoke MODULE check_smoke RTL_DIR "${rtl}"
   SOURCES "${rtl}/smoke.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS smoke)
@@ -78,6 +96,7 @@ set(VENDOR_MAC "" CACHE FILEPATH "Optional self-contained clocked vendor MAC Ver
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
 if(VERILATOR)
   set(HANDOFF_LINT COMMAND "${VERILATOR}" --lint-only -Wno-fatal --top-module gemm_array
+    "-I${CMAKE_SOURCE_DIR}/sim/acx"
     "${export_dir}/array.sv" "${export_dir}/gemm.sv" "${export_dir}/mac.sv" "${export_dir}/engine.sv")
 endif()
 add_custom_command(
@@ -93,7 +112,8 @@ add_custom_command(
 add_custom_target(handoff ALL DEPENDS "${export_stamp}")
 
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv")
-xls_compile(SOURCE dslx/math/mac.x OUTPUT "${clocked}/mac.sv" PIPELINE_STAGES ${MAC_STAGES})
+# The macros register both ends of this logic.
+compile_mac("${clocked}" mac PIPELINE_STAGES ${MAC_STAGES} NO_END_REGISTERS)
 configure_gemm("${clocked}/gemm.sv" CLOCKED)
 add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
 add_dependencies(handoff pipeline)
@@ -103,12 +123,27 @@ add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
   SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal
   TARGET_DEPENDS pipeline)
+add_sim(NAME mac_clocked TOP mac MODULE check_mac RTL_DIR "${clocked}"
+  SOURCES "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline)
+if(VERILATOR)
+  # The elaborated clocked MAC, in which test_primitives looks for the MLP72 macros.
+  add_custom_command(
+    OUTPUT "${clocked}/mac.json"
+    COMMAND "${VERILATOR}" --json-only -fno-inline -Wno-fatal --top-module mac
+      "-I${CMAKE_SOURCE_DIR}/sim/acx" --Mdir "${clocked}/mac_json"
+      --json-only-output "${clocked}/mac.json" "${clocked}/mac.sv"
+    DEPENDS "${clocked}/mac.sv"
+    VERBATIM)
+  add_custom_target(mac_json ALL DEPENDS "${clocked}/mac.json")
+  add_dependencies(mac_json pipeline)
+  add_test(NAME primitives COMMAND "${Python3_EXECUTABLE}" -m pytest -q sim/test_sim.py::test_primitives
+    --build-dir "${CMAKE_BINARY_DIR}" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
 set(uneven "${CMAKE_BINARY_DIR}/uneven_mac")
-xls_compile(SOURCE dslx/math/mac.x OUTPUT "${uneven}/fixed_mac.sv" MODULE fixed_mac TOP mac
-  PIPELINE_STAGES ${MAC_STAGES})
-add_custom_target(fixed_mac DEPENDS "${uneven}/fixed_mac.sv")
+compile_mac("${uneven}" fixed_mac PIPELINE_STAGES ${MAC_STAGES} NO_END_REGISTERS)
+add_custom_target(fixed_mac DEPENDS "${uneven}/mac.sv")
 add_sim(NAME uneven_mac TOP gemm MODULE check_gemm RTL_DIR "${uneven}"
-  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${uneven}/fixed_mac.sv" sim/uneven_mac.sv
+  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${uneven}/mac.sv" sim/uneven_mac.sv
   VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline fixed_mac)
 if(VENDOR_MAC)
   set(vendor_dir "${CMAKE_BINARY_DIR}/vendor")
@@ -139,13 +174,14 @@ set(tc_dir "${CMAKE_BINARY_DIR}/tc${NUM_TC}")
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine)
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
-configure_gemm("${tc_dir}/gemm.sv" CLOCKED)
+configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
 configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
 # Verilator sees loops between the routers because each has one wide output for unrelated signals.
 set(tc_flags -Wno-UNOPTFLAT)
 if(VERILATOR)
   set(TC_LINT COMMAND "${VERILATOR}" --lint-only ${tc_flags} --top-module gemm_array
+    "-I${CMAKE_SOURCE_DIR}/sim/acx"
     ${tc_rtl} "${tc_dir}/mac.sv")
 endif()
 add_custom_command(
