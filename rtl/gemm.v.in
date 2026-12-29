@@ -83,6 +83,12 @@
   reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*32 : 1)-1];
   reg [255:0] a, b, a_scales, b_scales;
   reg [23:0] sum0, sum1;
+  // The largest exponent field in each row of a tile, which is the scale of its MXINT8 block. The
+  // MAC finishes the columns of a row in order, so each block of K overwrites the one before.
+  reg [7:0] row_scales [0:BANKS*64-1];
+  reg [7:0] row_max, word_scale;
+  wire [7:0] exponent = result[22:15];
+  wire [7:0] next_max = result_place[4:0] == 5'd0 || exponent > row_max ? exponent : row_max;
   reg [4:0] mac_block;
   reg mac_bank, mac_from_zero, word_bank;
   // The top bits of an address are always zero if its buffer is smaller.
@@ -94,6 +100,9 @@
     if (fill_act_scales) act_scales[fill_bank] <= rdata;
     if (result_valid && !result_place[11]) sums0[result_place[10:0]] <= result;
     if (result_valid && result_place[11]) sums1[result_place[10:0]] <= result;
+    if (result_valid) row_max <= next_max;
+    if (result_valid) row_scales[result_place[11:5]] <= next_max;
+    word_scale <= row_scales[word_place[11:5]];
     b <= weights[{weight_bank, place[4:0], block}];
     b_scales <= weight_scales[{weight_bank, place[4:0]}];
     a <= acts[{act_bank, block}];
@@ -163,7 +172,7 @@
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}),
     .settings({TILE_ROWS, BANKS}), .all_done(all_done),
     .bus({arready, rvalid, rdata, rresp, rlast, rid, awready, wready, bvalid, bresp}),
-    .result_valid(result_valid), .word(word),
+    .result_valid(result_valid), .word(word), .scale(word_scale),
     .out({next_state, {ready, done, error, sharers, absent},
       {arvalid, araddr, arlen, arid, rready, awvalid, awaddr, wvalid, wdata, wstrb, bready},
       {fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank, fill_column, fill_block,

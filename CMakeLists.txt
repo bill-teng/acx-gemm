@@ -85,7 +85,8 @@ add_sim(NAME gemm TOP gemm MODULE check_gemm RTL_DIR "${rtl}"
 add_test(NAME reference COMMAND "${Python3_EXECUTABLE}" -m pytest -q tests
   -o "pythonpath='${CMAKE_BINARY_DIR}/host'" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 foreach(module engine fabric ddr4_arbiter)
-  add_test(NAME ${module} COMMAND "${XLS_BIN}/dslx_interpreter_main" "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core"
+  add_test(NAME ${module} COMMAND "${XLS_BIN}/dslx_interpreter_main"
+    "--dslx_path=${CMAKE_SOURCE_DIR}/dslx/core:${CMAKE_SOURCE_DIR}/dslx/math"
     "${CMAKE_SOURCE_DIR}/dslx/core/${module}.x")
 endforeach()
 

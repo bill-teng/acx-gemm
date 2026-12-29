@@ -25,25 +25,32 @@ def field(word, i, width=1):
     return (word >> (i * width)) & ((1 << width) - 1)
 
 
+class Written(bytes):
+    """A buffer of DDR4 that the array writes, as a 1 for each byte that it must write."""
+
+
 class Memories:
     """GDDR6 holds B and its scales, and DDR4 holds the queue, A, its scales and C.
 
     `ddr` lists the name, address and bytes of each buffer in DDR4. `gddr` does so for the
     columns of each core in GDDR6. With `shared_path`, the two readers of a core return their
-    beats on one path.
+    beats on one path. Writes to DDR4 are answered after `write_latency` cycles.
     """
 
-    def __init__(self, d, rng, ddr, gddr, shared_path):
+    def __init__(self, d, rng, ddr, gddr, shared_path, write_latency=DDR_LATENCY):
         self.d, self.rng = d, rng
         self.ddr, self.gddr = ddr, gddr
         self.shared_path = shared_path
+        self.write_latency = write_latency
         # Reads in flight on every NAP, and then on DDR4. Each finishes in order.
         self.pending = [deque() for _ in range(NAPS + 1)]
         self.sent = set()
         # Numbers the weight reads of each core, to tell which of two beats belongs to the older read.
         self.asked = [0] * CORES
         self.aws, self.wds, self.responses = deque(), deque(), deque()
-        self.written = {}
+        # Each byte that was written, those whose response was accepted, and the write beats
+        self.written, self.readable = {}, {}
+        self.beats = 0
         self.touched = [0] * NAPS
         self.counts = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
         # How often the two readers of a core ask together, the second is answered first,
@@ -60,7 +67,7 @@ class Memories:
         d.dc_arready.value = rng.random() > READ_STALL
         d.dc_awready.value = rng.random() > WRITE_STALL
         d.dc_wready.value = rng.random() > WRITE_STALL
-        d.dc_bvalid.value = bool(self.responses) and self.responses[0] <= cycle
+        d.dc_bvalid.value = bool(self.responses) and self.responses[0][0] <= cycle
         if self.shared_path:
             self.pick_readers(cycle)
         data = valid = 0
@@ -149,7 +156,16 @@ class Memories:
         for name, base, buf in self.ddr:
             lo, hi = max(pos, base), min(pos + DC_BYTES, base + len(buf))
             if hi > lo:
-                line[lo - pos : hi - pos] = buf[lo - base : hi - base]
+                if isinstance(buf, Written):
+                    for address in range(lo, hi):
+                        if buf[address - base]:
+                            assert address in self.readable, (
+                                f"{name} at {address:#x} is read before the response "
+                                "to its write"
+                            )
+                            line[address - pos] = self.readable[address]
+                else:
+                    line[lo - pos : hi - pos] = buf[lo - base : hi - base]
                 self.counts[name] += 1
                 hits += 1
         assert hits == 1, hex(pos)
@@ -160,7 +176,7 @@ class Memories:
     def write_ddr(self, cycle):
         """Accept writes to DDR4. Each byte is written once."""
         if self.get("dc_bvalid") and self.get("dc_bready"):
-            self.responses.popleft()
+            self.readable.update(self.responses.popleft()[1])
         if self.get("dc_awvalid") and self.get("dc_awready"):
             address = self.get("dc_awaddr")
             assert address % DC_BYTES == 0 and self.get("dc_awsize") == DC_SIZE
@@ -169,11 +185,14 @@ class Memories:
             self.wds.append((self.get("dc_wdata"), self.get("dc_wstrb")))
         if self.aws and self.wds:
             address, (word, enable) = self.aws.popleft(), self.wds.popleft()
+            beat = {}
             for off in range(DC_BYTES):
                 if field(enable, off):
                     assert address + off not in self.written
-                    self.written[address + off] = field(word, off, 8)
-            self.responses.append(cycle + DDR_LATENCY)
+                    beat[address + off] = field(word, off, 8)
+            self.written.update(beat)
+            self.beats += 1
+            self.responses.append((cycle + self.write_latency, beat))
 
     async def serve(self, failed):
         """Answer the array until it is done, and return the cycles.

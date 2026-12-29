@@ -2,7 +2,10 @@
 
 from collections import defaultdict, deque
 
+import torch
 from cocotb.triggers import FallingEdge, Timer
+
+from reference import fp24_to_float, quantize
 
 AXI_SIZE = 5
 BEAT_BYTES = 1 << AXI_SIZE
@@ -11,6 +14,28 @@ DESCRIPTOR_BYTES = 64
 QUEUE = 64
 OPERANDS = 4064
 STALL_PROBABILITY = 0.35
+# Formats of C
+FP24, MXINT8 = 0, 1
+
+
+def c_image(words, m, n, output):
+    """Return the bytes of C from c_base, and a 1 for each byte that must be written.
+
+    `words` are the FP24 values of an M x N C, and `output` is the format of the job. MXINT8
+    lays out C as A is laid out, with K = N. The padding of a row's last block is written,
+    and the bytes behind its scales are not.
+    """
+    if output == FP24:
+        data = b"".join(word.to_bytes(3, "little") for word in words)
+        return data, bytes([1]) * len(data)
+    values = torch.tensor(words, dtype=torch.int32).reshape(m, n)
+    elements, scales = quantize(fp24_to_float(values))
+    blocks = scales.size(-1)
+    pad = -blocks % 32
+    data = elements.numpy().tobytes()
+    data_scales = torch.nn.functional.pad(scales, (0, pad)).numpy().tobytes()
+    mask = bytes([1]) * len(data) + (bytes([1]) * blocks + bytes(pad)) * m
+    return data + data_scales, mask
 
 
 async def tick(d):
@@ -70,21 +95,21 @@ class Port:
 
 
 class Memory:
-    """The queue and the operands of a run, and the first `rows` x `cols` values of C.
+    """The queue and the operands of a run, and what the array writes behind them.
 
-    C starts at `end`, behind the operands. Its rows are `n` values apart. With `sample`,
-    the run ends once these values are written, because the rest has no memory.
-    A fault fails the "fetch" of a descriptor, a data "read" or a "write", or means that
-    the queue holds a bad "descriptor".
+    The C of every job starts at `end` or later. `rows` lines of `width` bytes are kept there,
+    `stride` bytes apart. With `sample`, the run ends once all of them are written, because
+    the rest of C has no memory. A fault fails the "fetch" of a descriptor, a data "read" or a
+    "write", or means that the queue holds a bad "descriptor" or an invalid "output".
     """
 
-    def __init__(self, rows, cols, n, fault, sample):
-        self.rows, self.cols, self.n = rows, cols, n
+    def __init__(self, rows, width, stride, fault, sample):
+        self.rows, self.width, self.stride = rows, width, stride
         self.fault, self.sample = fault, sample
         self.end = OPERANDS
         self.regions = []
-        self.c = bytearray(3 * rows * cols)
-        self.written = bytearray(3 * rows * cols)
+        self.c = bytearray(rows * width)
+        self.written = bytearray(rows * width)
 
     def add(self, data, vectors, total):
         """Store the first vectors of an operand, leave room for all, and return its address."""
@@ -118,20 +143,29 @@ class Memory:
         """Store the enabled bytes of one beat. Each byte of C is written once."""
         for off, byte in enumerate(data.to_bytes(BEAT_BYTES, "little")):
             if strobe >> off & 1:
-                row, byte_index = divmod(address + off - self.end, 3 * self.n)
-                assert 0 <= row < self.rows and byte_index < 3 * self.cols
-                index = row * self.cols * 3 + byte_index
-                assert not self.written[index]
+                row, column = divmod(address + off - self.end, self.stride)
+                assert 0 <= row < self.rows and column < self.width, (
+                    f"write outside of C at {address + off:#x}"
+                )
+                index = row * self.width + column
+                assert not self.written[index], f"byte {index} of C is written twice"
                 self.c[index] = byte
                 self.written[index] = 1
 
-    def words(self):
-        """Return C, which must be complete."""
-        assert all(self.written)
-        return [
-            int.from_bytes(self.c[i : i + 3], "little")
-            for i in range(0, len(self.c), 3)
+    def check_c(self, image, mask):
+        """C must hold the bytes of `image` where `mask` is set, and nothing elsewhere."""
+        wrong = [
+            i for i, (got, due) in enumerate(zip(self.written, mask)) if got != due
         ]
+        assert not wrong, (
+            f"{len(wrong)} bytes of C are missing or unexpected, from {wrong[:4]}"
+        )
+        wrong = [
+            (i, hex(got), hex(want))
+            for i, (got, want, due) in enumerate(zip(self.c, image, mask, strict=True))
+            if due and got != want
+        ]
+        assert not wrong, f"{len(wrong)} bytes of C differ: {wrong[:4]}"
 
 
 def check_held(v, held):

@@ -1,4 +1,5 @@
 import axi;
+import mxint8;
 
 type MasterIn = axi::MasterIn;
 type MasterOut = axi::MasterOut;
@@ -71,7 +72,8 @@ const ERROR = u3:4;
 const GEMM = u32:1;
 const DESCRIPTOR_BYTES = u64:64;
 const CHANNEL_BITS = u64:30;  // Of an address within a GDDR6 channel, which holds 1 GB
-const WORD_BYTES = u64:3;  // Of one value of C
+const WORD_BYTES = u64:3;  // Of one FP24 value of C
+const MXINT8 = u32:1;  // The `output` of a descriptor. 0 is packed FP24.
 
 // A row of A or a column of B. Also the distance from one of this engine's vectors to the next.
 struct Vector {
@@ -101,7 +103,24 @@ struct Job {
     // From the Share of the columns. Every engine has a tile left while fewer than `least` of this
     // engine's columns are done, and after that only the first `more` engines.
     least: u32, more: u32,
-    c_row_step: u64,
+    int8: bool,  // C is MXINT8, not FP24
+    c_row_step: u64, sc_row_step: u64,  // To the next row of C, and of its scales
+}
+
+// Where the writes of C or of its scales are: the address of this tile's first row, and of this row.
+struct Cursor {
+    tile: u64,
+    row: u64,
+}
+
+// One write for a word of C. FP24 writes every word. MXINT8 writes once the row of a tile is
+// complete: its block of 32 bytes, and then the block's scale.
+struct Write {
+    valid: bool,
+    addr: u64,
+    data: Beat,
+    strb: u32,
+    more: bool,  // Another write of this word follows
 }
 
 // One segment of a tile's weights, or of one row of activations.
@@ -167,10 +186,11 @@ pub struct State {
     pending: Pending[MAX_MACS], oldest: u4, in_flight: u5,
     sums: Sums[2],
     // Writes
-    word: Place, has_word: bool, split: bool, aw_done: bool, w_done: bool,
-    c_tile: u64, c_row: u64, c_word: u64,
+    word: Place, has_word: bool, second: bool, aw_done: bool, w_done: bool,
+    c: Cursor, sc: Cursor, c_word: u64,  // Only FP24 uses c_word, and only MXINT8 uses sc
+    bytes: Beat,  // The int8 values of this row up to the last word
     responses: u6,
-    pad: uN[1439],
+    pad: uN[990],
 }
 
 // Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
@@ -214,10 +234,14 @@ fn split(size: u32, unit_bits: u32, slot: Slot) -> Share {
     Share { first, count, least: least << unit_bits, more }
 }
 
+// Bytes from one vector of a matrix to the next, in its elements and in its scales.
+fn strides(blocks: u32) -> (u64, u64) {
+    ((blocks as u64) << u32:5, ((blocks as u64) + u64:31) & !u64:31)
+}
+
 // `left` neighbouring vectors of one matrix. `first` is the place of the first one in memory.
 fn axis(base: u64, scale_base: u64, blocks: u32, first: u32, left: u32) -> Axis {
-    let stride = (blocks as u64) << u32:5;
-    let scale_stride = ((blocks as u64) + u64:31) & !u64:31;
+    let (stride, scale_stride) = strides(blocks);
     let first = first as u64;
     Axis {
         first: Vector {
@@ -251,7 +275,7 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
     let m = (low >> u32:64) as u32;
     let n = (low >> u32:96) as u32;
     let k = (low >> u32:128) as u32;
-    let reserved = (low >> u32:160) as u32;
+    let output = (low >> u32:160) as u32;
     let a_base = (low >> u32:192) as u64;
     let b_base = high as u64;
     let sa_base = (high >> u32:64) as u64;
@@ -260,13 +284,15 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
     let dc_bases = a_base | sa_base | c_base;
     let dc_ok = !TC || ((dc_bases >> u32:40) == u64:0);
     let channel_ok = !TC || (((b_base | sb_base) >> CHANNEL_BITS) == u64:0);
-    let valid = (kernel == GEMM) && (decode <= u32:1) && (reserved == u32:0) &&
+    let valid = (kernel == GEMM) && (decode <= u32:1) && (output <= MXINT8) &&
                 (m != u32:0) && (n != u32:0) && (k != u32:0) &&
                 (((dc_bases | b_base | sb_base) as u5) == u5:0) && dc_ok && channel_ok;
 
     let blocks = ((k - u32:1) >> u32:5) + u32:1;
     let rows = axis(a_base, sa_base, blocks, u32:0, m);
-    let unit_bits = u32:0;
+    // An MXINT8 block of C holds 32 columns, so the TC that writes it must have all of them.
+    let int8 = output == MXINT8;
+    let unit_bits = if int8 { u32:5 } else { u32:0 };
     let share = split(n, unit_bits, slot);
     // A GDDR6 channel holds only the columns of its two TCs.
     let channel_first = if TC {
@@ -275,7 +301,11 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
         u32:0
     };
     let columns = axis(b_base, sb_base, blocks, share.first - channel_first, share.count);
-    let c_first = c_base + (share.first as u64) * WORD_BYTES;
+    // MXINT8 lays out C as A is laid out, with K = N. Its scales follow its M rows.
+    let (stride, sc_stride) = strides(((n - u32:1) >> u32:5) + u32:1);
+    let row_bytes = if int8 { stride } else { (n as u64) * WORD_BYTES };
+    let c_first = c_base + (share.first as u64) * if int8 { u64:1 } else { WORD_BYTES };
+    let sc_first = c_base + (m as u64) * stride + ((share.first >> u32:5) as u64);
     if !valid {
         State { phase: ERROR, ..zero!<State>() }
     } else if share.count == u32:0 {
@@ -284,11 +314,12 @@ fn begin_job<TC: bool>(s: State, low: Beat, high: Beat, slot: Slot) -> State {
         State {
             phase: RUN, queue_base: s.queue_base, count: s.count,
             job: Job {
-                blocks, rows, columns, least: share.least, more: share.more,
-                c_row_step: (n as u64) * WORD_BYTES,
+                blocks, rows, columns, least: share.least, more: share.more, int8,
+                c_row_step: row_bytes, sc_row_step: sc_stride,
             },
             weights: begin_stream(columns, rows), acts: begin_stream(rows, columns),
-            c_tile: c_first, c_row: c_first, c_word: c_first,
+            c: Cursor { tile: c_first, row: c_first }, sc: Cursor { tile: sc_first, row: sc_first },
+            c_word: c_first,
             ..zero!<State>()
         }
     }
@@ -469,9 +500,10 @@ fn retire(s: State) -> State {
     }
 }
 
-fn write_beat(offset: u64, split: bool, value: u24) -> (u64, Beat, u32, bool) {
+// The write of an FP24 word at `offset`, or with `second`, of the bytes that cross into the next beat.
+fn write_beat(offset: u64, second: bool, value: u24) -> Write {
     let first_byte = (offset & u64:31) as u32;
-    if !split {
+    if !second {
         let shift = first_byte << u32:3;
         let data = (value as Beat) << shift;
         let strb = match first_byte {
@@ -479,54 +511,89 @@ fn write_beat(offset: u64, split: bool, value: u24) -> (u64, Beat, u32, bool) {
             u32:31 => u32:0x1 << u32:31,
             _ => u32:0x7 << first_byte,
         };
-        (offset & !u64:31, data, strb, first_byte >= u32:30)
-    } else if first_byte == u32:30 {
-        ((offset & !u64:31) + u64:32, (value >> u24:16) as Beat, u32:0x1, false)
+        Write { valid: true, addr: offset & !u64:31, data, strb, more: first_byte >= u32:30 }
     } else {
-        ((offset & !u64:31) + u64:32, (value >> u24:8) as Beat, u32:0x3, false)
+        let addr = (offset & !u64:31) + u64:32;
+        if first_byte == u32:30 {
+            Write { valid: true, addr, data: (value >> u24:16) as Beat, strb: u32:0x1, more: false }
+        } else {
+            Write { valid: true, addr, data: (value >> u24:8) as Beat, strb: u32:0x3, more: false }
+        }
     }
+}
+
+// Adds the int8 of the word to the bytes of its row. Column 0 starts from zero, so the columns
+// that a row does not have stay zero.
+fn gather(s: State, word: u24, scale: u8) -> Beat {
+    let bytes = if s.word.column == u5:0 { Beat:0 } else { s.bytes };
+    bytes | ((mxint8::to_int8(word, scale) as Beat) << (s.word.column ++ u3:0))
+}
+
+// The write that the word of C at `s.word` makes now.
+fn next_write(s: State, word: u24, scale: u8, bytes: Beat) -> Write {
+    if !s.job.int8 {
+        write_beat(s.c_word, s.second, word)
+    } else if !s.second {
+        let last = s.word.column == s.sums[s.word.bank].last_column;
+        Write { valid: last, addr: s.c.row, data: bytes, strb: !u32:0, more: true }
+    } else {
+        let byte = s.sc.row as u5;
+        Write {
+            valid: true, addr: s.sc.row & !u64:31,
+            data: (scale as Beat) << (byte ++ u3:0), strb: u32:1 << byte, more: false,
+        }
+    }
+}
+
+// Moves on to the next row. After the last rows of some columns, `width` bytes on to the next
+// columns, at their first row.
+fn next_row(c: Cursor, step: u64, width: u64, last_rows: bool) -> Cursor {
+    let tile = if last_rows { c.tile + width } else { c.tile };
+    Cursor { tile, row: if last_rows { tile } else { c.row + step } }
 }
 
 // Points the writes at the next word of C, and frees the bank after the last.
 fn next_word(s: State, settings: Settings) -> State {
     let sums = s.sums[s.word.bank];
-    let next_row = s.c_row + s.job.c_row_step;
-    let tile_bytes = WORD_BYTES * TILE_COLUMNS as u64;
-    let next_tile = if sums.last_tile { s.c_tile + tile_bytes } else { s.c_tile };
     if s.word.column != sums.last_column {
         State {
             word: Place { column: s.word.column + u5:1, ..s.word },
             c_word: s.c_word + WORD_BYTES, ..s
         }
-    } else if s.word.row != sums.last_row {
-        State {
-            word: Place { row: s.word.row + u6:1, column: u5:0, ..s.word },
-            c_row: next_row, c_word: next_row, ..s
-        }
     } else {
-        let c_row = if sums.last_tile { next_tile } else { next_row };
-        State {
-            word: Place { bank: next_bank(s.word.bank, settings), ..zero!<Place>() },
-            sums: update(s.sums, s.word.bank, zero!<Sums>()),
-            c_tile: next_tile, c_row, c_word: c_row, ..s
+        let ends_sums = s.word.row == sums.last_row;
+        let last_rows = ends_sums && sums.last_tile;
+        let width = if s.job.int8 { TILE_COLUMNS as u64 } else { WORD_BYTES * TILE_COLUMNS as u64 };
+        let c = next_row(s.c, s.job.c_row_step, width, last_rows);
+        let sc = next_row(s.sc, s.job.sc_row_step, u64:1, last_rows);
+        let moved = State { c, sc, c_word: c.row, ..s };
+        if ends_sums {
+            State {
+                word: Place { bank: next_bank(s.word.bank, settings), ..zero!<Place>() },
+                sums: update(s.sums, s.word.bank, zero!<Sums>()), ..moved
+            }
+        } else {
+            State { word: Place { row: s.word.row + u6:1, column: u5:0, ..s.word }, ..moved }
         }
     }
 }
 
-// Sends writes one after another without waiting for their responses.
-fn can_write(s: State) -> bool { s.has_word && s.responses != u6:63 }
-fn write(s: State, needs_split: bool, bus: MasterIn, settings: Settings) -> State {
+// Sends writes one after another without waiting for their responses. A word without a write
+// passes in one cycle.
+fn can_write(s: State, w: Write) -> bool { s.has_word && w.valid && s.responses != u6:63 }
+fn write(s: State, w: Write, bus: MasterIn, settings: Settings) -> State {
+    let writing = can_write(s, w);
     let aw_done = s.aw_done || bus.awready;
     let w_done = s.w_done || bus.wready;
-    let sent = can_write(s) && aw_done && w_done;
-    let moved = if !can_write(s) {
-        s
-    } else if !sent {
+    let sent = writing && aw_done && w_done;
+    let moved = if sent && w.more {
+        State { second: true, aw_done: false, w_done: false, ..s }
+    } else if sent || (s.has_word && !w.valid) {
+        next_word(State { second: false, aw_done: false, w_done: false, ..s }, settings)
+    } else if writing {
         State { aw_done, w_done, ..s }
-    } else if needs_split {
-        State { split: true, aw_done: false, w_done: false, ..s }
     } else {
-        next_word(State { split: false, aw_done: false, w_done: false, ..s }, settings)
+        s
     };
     State {
         responses: s.responses + (sent as u6) - (bus.bvalid as u6),
@@ -538,9 +605,10 @@ fn write(s: State, needs_split: bool, bus: MasterIn, settings: Settings) -> Stat
 // Holds the result of a queue until all_done, when every engine that shares it has finished.
 fn step<TC: bool>(
     s: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
-    result_valid: bool, word: u24,
+    result_valid: bool, word: u24, scale: u8,
 ) -> (State, Status, MasterOut, Buffers) {
-    let (awaddr, wdata, wstrb, needs_split) = write_beat(s.c_word, s.split, word);
+    let bytes = gather(s, word, scale);
+    let w = next_write(s, word, scale, bytes);
     let status = Status {
         ready: s.phase == IDLE,
         done: s.phase == DONE || s.phase == ERROR,
@@ -552,8 +620,8 @@ fn step<TC: bool>(
     let bus_out = MasterOut {
         arvalid: s.read.valid, araddr: s.read.addr, arlen: s.read.two_beats as u8,
         arid: s.read.id, rready: true,
-        awvalid: can_write(s) && !s.aw_done, awaddr,
-        wvalid: can_write(s) && !s.w_done, wdata, wstrb,
+        awvalid: can_write(s, w) && !s.aw_done, awaddr: w.addr,
+        wvalid: can_write(s, w) && !s.w_done, wdata: w.data, wstrb: w.strb,
         bready: true,
     };
     let filling = bus.rvalid && s.phase == RUN;
@@ -564,13 +632,13 @@ fn step<TC: bool>(
     let moved = request(s, bus.arready, slot, settings);
     let moved = if issues { issue(moved, settings) } else { moved };
     let moved = if result_valid { retire(moved) } else { moved };
-    let moved = write(moved, needs_split, bus, settings);
+    let moved = write(moved, w, bus, settings);
     // The buffer returns this word in the next cycle, so its bank must already be full. A word that
     // is on the bus stays there after a failure.
     let on_bus = s.has_word && moved.word == s.word;
     let has_word = s.sums[moved.word.bank].full && moved.sums[moved.word.bank].full &&
                    (on_bus || !moved.failed);
-    let moved = State { has_word, ..moved };
+    let moved = State { has_word, bytes: if s.has_word { bytes } else { s.bytes }, ..moved };
     let buffers = Buffers {
         fill_weights: filling && to_weights && !fill_scales,
         fill_weight_scales: filling && to_weights && fill_scales,
@@ -628,23 +696,23 @@ fn step<TC: bool>(
 
 pub fn engine(
     state: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
-    result_valid: bool, word: u24,
+    result_valid: bool, word: u24, scale: u8,
 ) -> (State, Status, MasterOut, Buffers) {
-    step<false>(state, cmd, slot, settings, all_done, bus, result_valid, word)
+    step<false>(state, cmd, slot, settings, all_done, bus, result_valid, word, scale)
 }
 
 pub fn tc_engine(
     state: State, cmd: Command, slot: Slot, settings: Settings, all_done: bool, bus: MasterIn,
-    result_valid: bool, word: u24,
+    result_valid: bool, word: u24, scale: u8,
 ) -> (State, Status, MasterOut, Buffers) {
-    step<true>(state, cmd, slot, settings, all_done, bus, result_valid, word)
+    step<true>(state, cmd, slot, settings, all_done, bus, result_valid, word, scale)
 }
 
 const ALONE = Slot { index: u32:0, engines: u32:1 };
 const SETTINGS = Settings { tile_rows: u32:64, banks: u32:2 };
 
 fn tc_step(s: State, cmd: Command, bus: MasterIn) -> (State, Status, MasterOut, Buffers) {
-    tc_engine(s, cmd, ALONE, SETTINGS, true, bus, false, u24:0)
+    tc_engine(s, cmd, ALONE, SETTINGS, true, bus, false, u24:0, u8:0)
 }
 
 #[test]
@@ -686,9 +754,36 @@ fn test_fetches_descriptor_from_ddr() {
             first: Vector { addr: u64:0xc0, scale_addr: u64:0x80, left: u32:11 },
             step: Vector { addr: u64:128, scale_addr: u64:32, left: u32:1 },
         },
-        least: u32:11, more: u32:0, c_row_step: u64:33,
+        least: u32:11, more: u32:0, int8: false, c_row_step: u64:33, sc_row_step: u64:32,
     });
-    assert_eq(s.c_word, u64:0x60);
+    assert_eq((s.c, s.c_word), (Cursor { tile: u64:0x60, row: u64:0x60 }, u64:0x60));
+}
+
+#[test]
+fn test_lays_out_mxint8_c_as_a() {
+    let output = Beat:1 << u32:160;
+    let s = load(LOW | output, HIGH);
+    assert_eq((s.phase, s.job.int8), (RUN, true));
+    assert_eq((s.job.c_row_step, s.job.sc_row_step), (u64:32, u64:32));
+    assert_eq((s.c.row, s.sc.row), (u64:0x60, u64:0x60 + u64:3 * u64:32));
+
+    // The second of four engines gets the second of the 4 blocks that 97 columns make.
+    let low = (MXINT8 ++ u32:1) as uN[128] ++ (u32:97 ++ u32:3 ++ u32:0 ++ GEMM);
+    let slot = Slot { index: u32:1, engines: u32:4 };
+    let fetched = State { phase: LOAD, count: u32:1, ..zero!<State>() };
+    let s = begin_job<true>(fetched, low, HIGH, slot);
+    assert_eq((s.job.columns.first.left, s.job.c_row_step), (u32:32, u64:128));
+    assert_eq((s.c.row, s.sc.row), (u64:0x60 + u64:32, u64:0x60 + u64:3 * u64:128 + u64:1));
+
+    // 33 blocks, so that a row has two beats of scales. The engines get 9, 8, 8 and 8 of them.
+    let low = (MXINT8 ++ u32:1) as uN[128] ++ (u32:1056 ++ u32:5 ++ u32:0 ++ GEMM);
+    let s = begin_job<true>(fetched, low, HIGH, slot);
+    assert_eq((s.job.c_row_step, s.job.sc_row_step), (u64:1056, u64:64));
+    assert_eq((s.c.row, s.sc.row), (u64:0x60 + u64:9 * u64:32, u64:0x60 + u64:5 * u64:1056 + u64:9));
+    // The last two engines share a channel, so the last one's B follows the 8 blocks of the third.
+    let last = Slot { index: u32:3, engines: u32:4 };
+    let s = begin_job<true>(fetched, low, HIGH, last);
+    assert_eq(s.job.columns.first.addr, u64:0xc0 + u64:8 * u64:32 * u64:32);
 }
 
 #[test]
@@ -715,7 +810,8 @@ fn test_error_waits_for_the_bus_and_the_mac() {
     let (s, _, _, _) = tc_step(s, zero!<Command>(), last);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), nothing);
     assert_eq((s.phase, s.reads, s.in_flight), (RUN, u11:0, u5:1));
-    let (s, _, _, _) = tc_engine(s, zero!<Command>(), ALONE, SETTINGS, true, nothing, true, u24:0);
+    let (s, _, _, _) =
+        tc_engine(s, zero!<Command>(), ALONE, SETTINGS, true, nothing, true, u24:0, u8:0);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), nothing);
     let (s, status, _, _) = tc_step(s, zero!<Command>(), nothing);
     assert_eq((status.done, status.error), (true, true));
@@ -735,7 +831,8 @@ fn test_rejects_bad_queues() {
     assert_eq(start(u64:1 << u32:40, u32:1), ERROR);
     // Only TC engines limit the address.
     let cmd = Command { start: true, queue_base: u64:1 << u32:40, count: u32:1 };
-    let (s, _, _, _) = engine(zero!<State>(), cmd, ALONE, SETTINGS, true, zero!<MasterIn>(), false, u24:0);
+    let (s, _, _, _) =
+        engine(zero!<State>(), cmd, ALONE, SETTINGS, true, zero!<MasterIn>(), false, u24:0, u8:0);
     assert_eq(s.phase, LOAD);
 }
 
@@ -746,7 +843,8 @@ fn test_rejects_bad_descriptors() {
     assert_eq(load(LOW & !(Beat:0xffffffff << u32:64), HIGH).phase, ERROR);  // M
     assert_eq(load(LOW & !(Beat:0xffffffff << u32:96), HIGH).phase, ERROR);  // N
     assert_eq(load(LOW & !(Beat:0xffffffff << u32:128), HIGH).phase, ERROR);  // K
-    assert_eq(load(LOW | (Beat:1 << u32:160), HIGH).phase, ERROR);  // Reserved
+    assert_eq(load(LOW | (Beat:2 << u32:160), HIGH).phase, ERROR);  // Output
+    assert_eq(load(LOW | (Beat:1 << u32:191), HIGH).phase, ERROR);  // Output
     assert_eq(load(LOW | (Beat:1 << u32:192), HIGH).phase, ERROR);  // Unaligned A
     assert_eq(load(LOW | (Beat:1 << u32:232), HIGH).phase, ERROR);  // A beyond DDR4
     assert_eq(load(LOW, HIGH | (Beat:1 << u32:104)).phase, ERROR);  // A scales beyond DDR4
@@ -917,6 +1015,97 @@ fn test_engines_share_a_job() {
     check_shares<u32:32>(u32:1, u32:40, u32:2);
 }
 
+// Counts the MXINT8 blocks that one engine writes, and adds up their addresses and those of their
+// scales.
+fn int8_share(m: u32, n: u32, slot: Slot) -> (u32, u64, u64) {
+    let low = (MXINT8 ++ u32:1) as uN[128] ++ (n ++ m ++ u32:0 ++ GEMM);
+    let s = State { phase: LOAD, count: u32:1, ..zero!<State>() };
+    let s = begin_job<true>(s, low, Beat:0, slot);
+    if s.phase == DONE {
+        (u32:0, u64:0, u64:0)
+    } else {
+        let rows = count(s.job.rows);
+        let blocks = (s.job.columns.first.left + u32:31) >> u32:5;
+        let writes = rows * blocks;
+        let data = writes as u64 * s.c.row +
+                   blocks as u64 * sum_below(rows) * s.job.c_row_step +
+                   rows as u64 * sum_below(blocks) * u64:32;
+        let scales = writes as u64 * s.sc.row +
+                     blocks as u64 * sum_below(rows) * s.job.sc_row_step +
+                     rows as u64 * sum_below(blocks);
+        (writes, data, scales)
+    }
+}
+
+fn check_int8_shares<ENGINES: u32>(m: u32, n: u32) {
+    let (writes, data, scales) =
+        for (index, (writes, data, scales)) in u32:0..ENGINES {
+            let (w, d, s) = int8_share(m, n, Slot { index, engines: ENGINES });
+            (writes + w, data + d, scales + s)
+        }((u32:0, u64:0, u64:0));
+    let blocks = (n + u32:31) >> u32:5;
+    let stride = blocks as u64 * u64:32;
+    let sc_stride = (blocks as u64 + u64:31) & !u64:31;
+    let all = m * blocks;
+    let rows_sum = blocks as u64 * sum_below(m);
+    let blocks_sum = m as u64 * sum_below(blocks);
+    assert_eq(writes, all);
+    assert_eq(data, rows_sum * stride + blocks_sum * u64:32);
+    assert_eq(scales, all as u64 * m as u64 * stride + rows_sum * sc_stride + blocks_sum);
+}
+
+#[test]
+fn test_engines_share_the_blocks_of_an_mxint8_job() {
+    check_int8_shares<u32:1>(u32:3, u32:70);
+    check_int8_shares<u32:4>(u32:3, u32:129);  // More blocks than engines
+    check_int8_shares<u32:4>(u32:3, u32:33);  // Fewer blocks than engines
+    check_int8_shares<u32:5>(u32:2, u32:1056);  // Two beats of scales in a row
+    check_int8_shares<u32:32>(u32:40, u32:31);
+    check_int8_shares<u32:32>(u32:1, u32:1024);
+}
+
+fn mxint8_step(s: State, bus: MasterIn, word: u24) -> (State, MasterOut) {
+    let (s, _, pins, _) =
+        tc_engine(s, zero!<Command>(), ALONE, SETTINGS, true, bus, false, word, u8:127);
+    (s, pins)
+}
+
+#[test]
+fn test_writes_an_mxint8_block_and_then_its_scale() {
+    // A tile of one row and three columns, which are block 33 of their row.
+    let sums = Sums {
+        closed: true, full: true, last_row: u6:0, last_column: u5:2, last_tile: true
+    };
+    let s = State {
+        phase: RUN, has_word: true, sums: [sums, zero!<Sums>()],
+        job: Job { int8: true, ..zero!<Job>() },
+        c: Cursor { tile: u64:0x1000, row: u64:0x1000 },
+        sc: Cursor { tile: u64:0x2021, row: u64:0x2021 },
+        ..zero!<State>()
+    };
+    let nothing = zero!<MasterIn>();
+    // 1.0 and -1.0 do not write.
+    let (s, bus) = mxint8_step(s, nothing, u24:0x3f8000);
+    assert_eq((bus.awvalid, bus.wvalid), (false, false));
+    let (s, bus) = mxint8_step(s, nothing, u24:0xbf8000);
+    assert_eq((bus.awvalid, bus.wvalid), (false, false));
+
+    let block = (true, u64:0x1000, true, Beat:0x40c040, !u32:0);
+    let (s, bus) = mxint8_step(s, nothing, u24:0x3f8000);
+    assert_eq((bus.awvalid, bus.awaddr, bus.wvalid, bus.wdata, bus.wstrb), block);
+    let (s, bus) = mxint8_step(s, MasterIn { awready: true, ..nothing }, u24:0x3f8000);
+    assert_eq((bus.awvalid, bus.awaddr, bus.wvalid, bus.wdata, bus.wstrb), block);
+    let (s, bus) = mxint8_step(s, MasterIn { wready: true, ..nothing }, u24:0x3f8000);
+    assert_eq((bus.awvalid, bus.wvalid, bus.wdata, bus.wstrb), (false, true, block.3, block.4));
+
+    let ready = MasterIn { awready: true, wready: true, ..nothing };
+    let (s, bus) = mxint8_step(s, ready, u24:0x3f8000);
+    assert_eq((bus.awvalid, bus.awaddr, bus.wvalid), (true, u64:0x2020, true));
+    assert_eq((bus.wdata, bus.wstrb), (Beat:0x7f00, u32:2));
+    let (s, bus) = mxint8_step(s, nothing, u24:0);
+    assert_eq((bus.awvalid, bus.wvalid, s.has_word, s.responses), (false, false, false, u6:2));
+}
+
 #[test]
 fn test_engine_without_a_share_skips_the_job() {
     let slot = Slot { index: u32:40, engines: u32:41 };
@@ -967,9 +1156,10 @@ fn test_result_waits_for_every_engine() {
     for (phase, ()) in [DONE, ERROR] {
         let ended = State { phase, ..zero!<State>() };
         let (pins, bus) = (zero!<Command>(), zero!<MasterIn>());
-        let (s, status, _, _) = engine(ended, pins, ALONE, SETTINGS, false, bus, false, u24:0);
+        let (s, status, _, _) =
+            engine(ended, pins, ALONE, SETTINGS, false, bus, false, u24:0, u8:0);
         assert_eq((s, status.ready, status.done, status.error), (ended, false, true, phase == ERROR));
-        let (s, _, _, _) = engine(ended, pins, ALONE, SETTINGS, true, bus, false, u24:0);
+        let (s, _, _, _) = engine(ended, pins, ALONE, SETTINGS, true, bus, false, u24:0, u8:0);
         assert_eq(s, zero!<State>());
     }(())
 }

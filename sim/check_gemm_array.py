@@ -3,7 +3,7 @@
 import cocotb
 import cocotb.clock
 from check_gemm import check_cycles, execute, reset, shapes
-from memory import Port
+from memory import MXINT8, Port
 
 # Cycles without stalls until the slowest of four ports finishes, by decode mode.
 PORTS = 4
@@ -32,6 +32,15 @@ async def shared_job(d, decode):
     for size in ((2 * count + 1, 3, 65), (1, 2 * count + 1, 65), (1, 1, 33)):
         await execute(d, size, decode, True, ports=ports)
     await execute(d, (3, 32, 65), decode, True, jobs=3, ports=ports)
+
+
+@cocotb.test()
+async def mxint8_job(d):
+    """Fewer blocks of 32 columns than ports, and then more."""
+    ports = await start(d)
+    count = len(ports)
+    for size in ((3, 33, 65), (3, 2 * 32 * count + 1, 65)):
+        await execute(d, size, False, True, ports=ports, outputs=(MXINT8,))
 
 
 @cocotb.test()

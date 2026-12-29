@@ -1,4 +1,4 @@
-"""Run GEMM jobs on one engine, and compare every value of C with the reference."""
+"""Run GEMM jobs on one engine, and compare every byte of C with the reference."""
 
 import random
 
@@ -6,7 +6,17 @@ import acx
 import cocotb
 import cocotb.triggers
 import torch
-from memory import BEAT_BYTES, DESCRIPTOR_BYTES, QUEUE, Memory, serve, tick
+from memory import (
+    BEAT_BYTES,
+    DESCRIPTOR_BYTES,
+    FP24,
+    MXINT8,
+    QUEUE,
+    Memory,
+    c_image,
+    serve,
+    tick,
+)
 
 from reference import gemm, quantize
 
@@ -16,7 +26,20 @@ TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
 TILE_COLUMNS = 32
 SEGMENT_BLOCKS = 32
+# The log2 of the columns of C that one engine takes together
+UNIT_BITS = {FP24: 0, MXINT8: 5}
 SLOW_MEMORY = 60
+# One column to more than a beat of scales in a row, and more than a tile each way
+MXINT8_SIZES = (
+    (3, 1, 65),
+    (2, 31, 65),
+    (2, 32, 65),
+    (2, 33, 65),
+    (3, 129, 33),
+    (2, 1024, 33),
+    (2, 1056, 33),
+    (65, 33, 1057),
+)
 
 
 def shapes(m: int) -> dict[str, tuple[int, int, int]]:
@@ -77,43 +100,51 @@ def shapes(m: int) -> dict[str, tuple[int, int, int]]:
     }
 
 
-def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
+def share(
+    m: int, n: int, engine: int, engines: int, unit_bits: int
+) -> tuple[range, range]:
     """Rows and columns of C that one engine of an array computes."""
-    # Neighbouring columns. The first n % engines engines have one more.
-    least, more = divmod(n, engines)
+    # Neighbouring units of 2**unit_bits columns. The first engines have one more if need be.
+    least, more = divmod(-(-n >> unit_bits), engines)
     first = engine * least + min(engine, more)
-    return range(m), range(first, first + least + (engine < more))
+    last = first + least + (engine < more)
+    return range(m), range(min(first << unit_bits, n), min(last << unit_bits, n))
 
 
-def traffic(rows: range, cols: range, first: int, n: int, k: int) -> tuple[int, int]:
+def write_beats(rows: range, cols: range, n: int, output: int) -> int:
+    """Write beats of the engine that computes these rows and columns of a job's C."""
+    if output == MXINT8:
+        # The 32 bytes of each block, and then its scale
+        return 2 * len(rows) * -(-len(cols) // 32)
+    # A value that crosses a beat boundary needs a second write. C starts on a boundary.
+    return sum(
+        1 + (FP24_BYTES * (row * n + col) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
+        for row in rows
+        for col in cols
+    )
+
+
+def traffic(rows: range, cols: range, n: int, k: int, output: int) -> tuple[int, int]:
     """Bytes one engine reads and writes for its rows and columns of a job.
 
-    This leaves out the descriptor. The job's C starts at word `first` of a matrix with
-    n columns. Each tile reads its rows of A and columns of B once, with their scales.
+    This leaves out the descriptor. The job's C has n columns. Each tile reads its rows of A
+    and columns of B once, with their scales.
     """
     blocks = -(-k // 32)
     vector_beats = blocks + -(-blocks // SEGMENT_BLOCKS)
     weights = len(cols) * -(-len(rows) // TILE_ROWS)
     acts = len(rows) * -(-len(cols) // TILE_COLUMNS)
     reads = vector_beats * (weights + acts)
-    # An output that crosses a beat boundary needs a second write.
-    writes = sum(
-        1
-        + (FP24_BYTES * (first + row * n + col) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
-        for row in rows
-        for col in cols
-    )
-    return reads * BEAT_BYTES, writes * BEAT_BYTES
+    return reads * BEAT_BYTES, write_beats(rows, cols, n, output) * BEAT_BYTES
 
 
-def check_traffic(moved, parts, queue_bytes, memory, k):
+def check_traffic(moved, parts, queue_bytes, k):
     """Compare the bytes that each port read and wrote with its share of the jobs."""
     for i, got in enumerate(moved):
         reads, writes = queue_bytes, 0
-        for (m, n), bases in parts:
-            first = (bases[-1] - memory.end) // 3
-            mine = share(min(m, memory.rows), min(n, memory.cols), i, len(moved))
-            job_reads, job_writes = traffic(*mine, first, memory.n, k)
+        for (m, n), _, output in parts:
+            mine = share(m, n, i, len(moved), UNIT_BITS[output])
+            job_reads, job_writes = traffic(*mine, n, k, output)
             reads += job_reads
             writes += job_writes
         assert got == (reads, writes), (
@@ -154,15 +185,6 @@ def expected(a, b, k):
     return gemm(*tensors(a), *tensors(b)).reshape(-1).tolist()
 
 
-def assert_fp24_equal(got: list[int], want: list[int]) -> None:
-    wrong = [
-        (i, hex(g), hex(w))
-        for i, (g, w) in enumerate(zip(got, want, strict=True))
-        if g != w
-    ]
-    assert not wrong, f"{len(wrong)} of {len(want)} words differ: {wrong[:4]}"
-
-
 def cut(m, n, bases, operands, jobs):
     """Cut a job into contiguous jobs by row, or by column if it has a single row."""
     a, b, sa, sb, c = bases
@@ -190,12 +212,16 @@ async def execute(
     jobs=1,
     ports=None,
     latency=1,
+    outputs=(FP24,),
 ):
     """Queue a job as `jobs` descriptors, serve the memory of every port and check C.
 
-    A fault fails the "fetch" of a descriptor, a data "read" or a "write", or adds
-    a zeroed "descriptor" after the job. With `sample`, the run ends after the first tile.
+    The job is queued once for each format in `outputs`, each with its own C. Only FP24 can
+    be cut into several descriptors. A fault fails the "fetch" of a descriptor, a data "read"
+    or a "write", or adds a zeroed "descriptor" or one with an invalid "output" after the job.
+    With `sample`, the run ends after the first tile.
     """
+    assert jobs == 1 or MXINT8 not in outputs
     m, n, k = size
     ports = ports or [d]
     gen = torch.Generator().manual_seed(seed)
@@ -203,21 +229,44 @@ async def execute(
     rows, cols = (min(m, TILE_ROWS), min(n, TILE_COLUMNS)) if sample else (m, n)
     a, sa = inputs(rows, k, gen)
     b, sb = inputs(cols, k, gen)
-    memory = Memory(rows, cols, n, fault, sample)
+    words = expected((a, sa), (b, sb), k)
+    # The C of each format follows the one before it, on a beat boundary.
+    image, mask, starts = bytearray(), bytearray(), []
+    for output in outputs:
+        gap = bytes(-len(image) % BEAT_BYTES)
+        image += gap
+        mask += gap
+        starts.append(len(image))
+        data, due = c_image(words, rows, cols, output)
+        image += data
+        mask += due
+    if sample:
+        # Only the first tile of C is kept, and its rows are n values apart.
+        memory = Memory(rows, FP24_BYTES * cols, FP24_BYTES * n, fault, sample)
+    else:
+        memory = Memory(1, len(mask), len(mask), fault, sample)
     bases = [
         memory.add(a, rows, m),
         memory.add(b, cols, n),
         memory.add(sa, rows, m),
         memory.add(sb, cols, n),
-        memory.end,
     ]
-    parts = list(cut(m, n, bases, (a, b, sa, sb), jobs))
+    parts = [
+        (part, part_bases, output)
+        for output, start in zip(outputs, starts)
+        for part, part_bases in cut(
+            m, n, [*bases, memory.end + start], (a, b, sa, sb), jobs
+        )
+    ]
     queue = b"".join(
-        bytes(acx.gemm_descriptor(*part, k, decode, *part_bases))
-        for part, part_bases in parts
+        bytes(acx.gemm_descriptor(*part, k, decode, *part_bases, output=output))
+        for part, part_bases, output in parts
     )
     if fault == "descriptor":
         queue += bytes(DESCRIPTOR_BYTES)
+    if fault == "output":
+        invalid = acx.gemm_descriptor(m, n, k, decode, *bases, memory.end, output=2)
+        queue += bytes(invalid)
     memory.add_queue(queue)
     d.queue_base.value = QUEUE
     d.count.value = len(queue) // DESCRIPTOR_BYTES
@@ -225,7 +274,7 @@ async def execute(
     d.start.value = 1
     await tick(ports[0])
     d.start.value = 0
-    timeout = 2000 + m * n * (250 + 60 * ((k + 31) // 32))
+    timeout = 2000 + len(outputs) * m * n * (250 + 60 * ((k + 31) // 32))
     tasks = []
     for i, port in enumerate(ports):
         rng = random.Random(seed + i) if stalls else None
@@ -234,20 +283,20 @@ async def execute(
     cycles, rd_bytes, wr_bytes = zip(*(task.result() for task in tasks))
     if fault in ("fetch", "read", "write"):
         return
-    assert_fp24_equal(memory.words(), expected((a, sa), (b, sb), k))
+    memory.check_c(image, mask)
     # The engine is already reading the next tile when a sample ends.
     if not sample:
-        check_traffic(list(zip(rd_bytes, wr_bytes)), parts, len(queue), memory, k)
+        check_traffic(list(zip(rd_bytes, wr_bytes)), parts, len(queue), k)
     result = {
         "shape": size,
         "decode": decode,
         "stalls": stalls,
         "seed": seed,
         "cycles": max(cycles),
-        "macs": rows * cols * k,
+        "macs": len(outputs) * rows * cols * k,
         "read_bytes": sum(rd_bytes),
         "write_bus_bytes": sum(wr_bytes),
-        "outputs": rows * cols,
+        "outputs": len(outputs) * rows * cols,
         "sampled": sample,
     }
     cocotb.log.info("%s", result)
@@ -283,21 +332,23 @@ async def reset(d):
     await tick(d)
 
 
-def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
-    """Shape, decode mode and cycle limit without stalls for each full request."""
+def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int, int | None]]:
+    """Shape, decode mode, format of C and cycle limit without stalls for each full request."""
     selected = cocotb.plusargs.get("op")
     if not selected:
         return {
-            "tail": ((3, 11, 97), False, 249),
-            "scale_boundary": ((1, 3, 1057), True, 455),
-            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1279),
-            "state_read_decode": (shapes(1)["linear.state_read"], True, 839),
-            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5431),
-            "tiles": ((67, 33, 1057), False, 95180),
+            "tail": ((3, 11, 97), False, FP24, 249),
+            "scale_boundary": ((1, 3, 1057), True, FP24, 455),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, FP24, 1279),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, FP24, 839),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, FP24, 5431),
+            "tiles": ((67, 33, 1057), False, FP24, 95180),
+            # One block of K, so that C takes longer to write than to compute
+            "mxint8_writes": ((64, 128, 32), False, MXINT8, 10581),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {
-        op: (size, rows == 1, None)
+        op: (size, rows == 1, FP24, None)
         for op, size in shapes(rows).items()
         if selected in ("all", op)
     }
@@ -327,11 +378,13 @@ async def sequence_without_reset(d):
     )
     d.start.value = 0
     await tick(d)
-    for fault in ("fetch", "read", "write", "descriptor"):
+    for fault in ("fetch", "read", "write", "descriptor", "output"):
         await execute(d, (1, 1, 32), True, True, fault)
         await execute(d, (5, 40, 1057), False, True, fault, latency=SLOW_MEMORY)
+        # Slow responses, so a write can fail while the bytes of a later row are gathered.
+        await execute(d, (5, 40, 65), False, True, fault, outputs=(MXINT8,))
     for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
-        size, decode, _ = FULL_CASES[case]
+        size, decode, _, _ = FULL_CASES[case]
         for stalls in (False, True):
             await execute(d, size, decode, stalls, seed=seed)
 
@@ -348,10 +401,26 @@ async def queued_jobs(d, decode, stalls):
 @cocotb.test()
 @cocotb.parametrize(case=named(FULL_CASES), stalls=[False, True])
 async def full_matrix(d, case, stalls):
-    size, decode, limit = FULL_CASES[case]
+    size, decode, output, limit = FULL_CASES[case]
     await reset(d)
-    result = await execute(d, size, decode, stalls)
+    result = await execute(d, size, decode, stalls, outputs=(output,))
     check_cycles(result["cycles"], limit, stalls)
+
+
+@cocotb.test(skip=OP_SELECTED)
+@cocotb.parametrize(stalls=[False, True])
+async def mxint8_output(d, stalls):
+    await reset(d)
+    for size in MXINT8_SIZES:
+        await execute(d, size, False, stalls, outputs=(MXINT8,))
+
+
+@cocotb.test(skip=OP_SELECTED)
+@cocotb.parametrize(stalls=[False, True])
+async def mixed_formats(d, stalls):
+    """One queue holds FP24 and MXINT8 jobs, each with its own C."""
+    await reset(d)
+    await execute(d, (5, 65, 97), False, stalls, outputs=(FP24, MXINT8, MXINT8, FP24))
 
 
 # With one row per tile, the reads take longer than the MACs, so buffering cannot hide latency.
