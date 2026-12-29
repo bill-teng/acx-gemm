@@ -2,7 +2,8 @@
 
 Time is in clk cycles. One MAC takes one block of 32 elements of K. All cores run in step, so
 the model follows one core and charges DDR4 for what every core asks of it. Memory never
-stalls: DDR4 moves 64 bytes per clk and GDDR6 runs at its peak rate.
+stalls: DDR4 moves 64 bytes per clk, and GDDR6 runs at its peak rate unless sustained() says
+otherwise.
 """
 
 from collections import deque
@@ -13,6 +14,8 @@ from math import ceil
 SEGMENT = 32  # blocks
 BANKS = 2  # of weights, activations and sums
 GDDR_PEAK = 512e9 / 300e6 / 32 / 32  # blocks per clk for each of 32 cores
+CHANNELS = 16  # of GDDR6
+NAP_READS = 16  # in flight with one ID, from UG089
 
 
 @dataclass(frozen=True)
@@ -23,7 +26,7 @@ class Design:
     row_lanes: bool = False  # the lanes hold different rows, not different columns
     cores: int = 32
     tile_columns: int = 32
-    tile_rows: int = 64
+    tile_rows: int = 16
     group_rows: int = 8  # in one bank of activations
     latency: int = 8  # clk between two uses of a sum
     gddr: float = GDDR_PEAK
@@ -41,6 +44,7 @@ BASELINE = Design(
     inputs=1,
     row_lanes=True,
     tile_columns=16,
+    tile_rows=64,
     group_rows=1,
     latency=9,
     gddr=1.0,
@@ -88,9 +92,14 @@ def evenly(total: int, size: int) -> list[int]:
     return [(total + i) // count for i in range(count)]
 
 
+def sustained(latency: int, burst: int, channels: int = CHANNELS) -> float:
+    """Return the blocks per clk that a core gets from its two NAPs."""
+    return min(GDDR_PEAK * channels / CHANNELS, 2 * NAP_READS * burst / latency)
+
+
 def plan(d: Design, m: int, n: int, k: int):
     """Return the banks of weights and activations in order, and (groups, writes) per tile."""
-    by_rows = m >= d.cores or m >= n if d.pr15_split else m > n and n <= d.tile_columns
+    by_rows = d.pr15_split and (m >= d.cores or m >= n)
     rows, columns = (ceil(m / d.cores), n) if by_rows else (m, ceil(n / d.cores))
     active = min(d.cores, m if by_rows else n)
     readers = (
@@ -247,14 +256,23 @@ LAYERS = [
     (256, 128),
     (128, 128),
 ]
-SHAPES = [(m, 4096, 8192) for m in (1, 4, 8, 9, 12, 16, 32)] + [
+SHAPES = [(m, 4096, 8192) for m in (1, 2, 4, 8, 9, 12, 16)] + [
     (8, 2048, 4096),
     (8, 128, 4096),
     (16, 32768, 512),
-    (128, 24, 16384),
+    (16, 24, 16384),
     (1024, 1024, 1024),
     (1024, 64, 1024),
 ]
+
+
+def text_layers(d: Design, m: int) -> str:
+    runs = [simulate(d, m, n, k) for n, k in LAYERS]
+    clk = sum(r["clk"] for r in runs)
+    macs = sum(r["clk"] * r["macs"] for r in runs) / clk
+    # The share of the peak, whatever rate this design can sustain
+    gddr = sum(r["clk"] * r["gddr"] for r in runs) / clk * d.gddr / GDDR_PEAK
+    return f"{clk:8} clk  MACs {macs:4.0%}  GDDR6 {gddr:4.0%}"
 
 
 def main() -> None:
@@ -268,7 +286,6 @@ def main() -> None:
         COLUMN_LANES,
         DDR_SCALES,
         replace(COLUMN_LANES, name="Column lanes, C not packed", pack_writes=False),
-        replace(COLUMN_LANES, name="Column lanes, PR 15's split", pr15_split=True),
     )
     for shape in SHAPES:
         print(f"\n{shape}")
@@ -278,13 +295,19 @@ def main() -> None:
                 f"  {d.name:32} {r['clk']:8} clk  MACs {r['macs']:4.0%}"
                 f"  GDDR6 {r['gddr']:4.0%}  DDR4 {r['ddr']:4.0%}"
             )
-    for m in (8, 9, 12, 16):
+    for m in (1, 2, 4, 8, 9, 12, 16):
         print(f"\nAll text layers, {m} rows")
         for d in designs[:2]:
-            runs = [simulate(d, m, n, k) for n, k in LAYERS]
-            clk = sum(r["clk"] for r in runs)
-            macs = sum(r["clk"] * r["macs"] for r in runs) / clk
-            print(f"  {d.name:32} {clk:8} clk  MACs {macs:4.0%}")
+            print(f"  {d.name:32} {text_layers(d, m)}")
+    for m in (1, 8, 16):
+        print(f"\nAll text layers, {m} rows, by GDDR6 latency and beats per read")
+        for latency, burst in product((45, 100, 200), (1, 4, 16)):
+            rate = sustained(latency, burst)
+            d = replace(COLUMN_LANES, gddr=rate, gddr_latency=latency)
+            share = rate / GDDR_PEAK
+            print(
+                f"  {latency:3} clk, {burst:2}: {share:4.0%} of peak {text_layers(d, m)}"
+            )
 
 
 if __name__ == "__main__":
