@@ -14,7 +14,7 @@ STALL_SLOWDOWN = 1.65
 FP24_BYTES = 3
 TILE_ROWS = int(cocotb.plusargs["tile_rows"])
 BUFFER_BANKS = int(cocotb.plusargs["buffer_banks"])
-TILE_COLUMNS = 16
+TILE_COLUMNS = 32
 SEGMENT_BLOCKS = 32
 SLOW_MEMORY = 60
 
@@ -292,10 +292,10 @@ def full_cases() -> dict[str, tuple[tuple[int, int, int], bool, int | None]]:
         return {
             "tail": ((3, 11, 97), False, 249),
             "scale_boundary": ((1, 3, 1057), True, 455),
-            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1165),
-            "state_read_decode": (shapes(1)["linear.state_read"], True, 778),
-            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5034),
-            "tiles": ((67, 18, 1057), False, 57921),
+            "state_read_prefill": (shapes(2)["linear.state_read"], False, 1279),
+            "state_read_decode": (shapes(1)["linear.state_read"], True, 839),
+            "weights_proj": (shapes(1)["indexer.weights_proj"], True, 5431),
+            "tiles": ((67, 33, 1057), False, 95180),
         }
     rows = int(cocotb.plusargs["rows"])
     cases = {
@@ -331,7 +331,7 @@ async def sequence_without_reset(d):
     await tick(d)
     for fault in ("fetch", "read", "write", "descriptor"):
         await execute(d, (1, 1, 32), True, True, fault)
-        await execute(d, (5, 20, 1057), False, True, fault, latency=SLOW_MEMORY)
+        await execute(d, (5, 40, 1057), False, True, fault, latency=SLOW_MEMORY)
     for seed, case in enumerate(("tail", "scale_boundary", "state_read_decode")):
         size, decode, _ = FULL_CASES[case]
         for stalls in (False, True):
@@ -343,7 +343,7 @@ async def sequence_without_reset(d):
 async def queued_jobs(d, decode, stalls):
     """One engine computes the same C from several smaller jobs as from a whole one."""
     await reset(d)
-    size = (1, 96, 65) if decode else (5, 32, 33)
+    size = (1, 192, 65) if decode else (5, 64, 33)
     await execute(d, size, decode, stalls, jobs=3)
 
 
@@ -361,7 +361,7 @@ async def full_matrix(d, case, stalls):
 async def slow_memory(d):
     """Double buffering hides the latency of the memory once the buffers are full."""
     await reset(d)
-    size = (64, 32, 1024)
+    size = (64, 64, 1024)
     fast = await execute(d, size, False, False)
     slow = await execute(d, size, False, False, latency=SLOW_MEMORY)
     assert slow["cycles"] < fast["cycles"] + 5 * SLOW_MEMORY

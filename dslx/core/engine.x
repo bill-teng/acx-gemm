@@ -5,14 +5,15 @@ type MasterOut = axi::MasterOut;
 type Sharing = axi::Sharing;
 type Beat = uN[256];
 
-// The engine computes C in tiles of up to `tile_rows` rows and 16 columns, and each tile in segments of
+// The engine computes C in tiles of up to `tile_rows` rows and 32 columns, and each tile in segments of
 // up to 32 blocks of K. For each segment it buffers the weights of every column once, then
 // streams the rows of A past them. Every beat of A meets every column before the next one, so
 // the sums of a tile take turns in the MAC. They wait in a buffer between segments.
 //
 // Weights, activations and sums each have one or two banks. With two, the MAC uses one bank while
 // the next one fills, or while the sums of the last tile are written to C.
-const TILE_COLUMNS = u32:16;
+const TILE_COLUMNS = u32:32;
+const MAX_MACS = u32:16;  // In flight. The queue of results in gemm.v holds this many.
 
 // Runs `count` descriptors, which lie next to each other from the address `queue_base`.
 pub struct Command {
@@ -44,14 +45,14 @@ pub struct Status {
 struct Place {
     bank: u1,
     row: u6,
-    column: u4,
+    column: u5,
 }
 
 // Controls the buffers and the MAC in gemm.v. Every buffer returns what it reads one cycle later.
 pub struct Buffers {
     // Stores the beat on the bus.
     fill_weights: bool, fill_weight_scales: bool, fill_acts: bool, fill_act_scales: bool,
-    fill_bank: u1, fill_column: u4, fill_block: u5,
+    fill_bank: u1, fill_column: u5, fill_block: u5,
     // Starts a MAC, which adds to the sum at `place` or to zero.
     issue: bool, from_zero: bool,
     weight_bank: u1, act_bank: u1, block: u5, place: Place,
@@ -106,7 +107,7 @@ struct Job {
 struct Bank {
     requested: bool,
     full: bool,
-    last_column: u4,
+    last_column: u5,
     last_block: u5,
     odd: u1,  // Starts in the second half of a 64-byte line
     first_segment: bool, last_segment: bool,
@@ -114,7 +115,7 @@ struct Bank {
     last_row: bool,  // Of the tile
     last_tile: bool,  // Of these columns
     // What has arrived: the place of the next data beat, and the number of scale beats
-    fill_column: u4, fill_block: u5, scales: u5,
+    fill_column: u5, fill_block: u5, scales: u6,
 }
 
 // Walks through the reads that fill one kind of bank.
@@ -142,7 +143,7 @@ struct Read {
 struct Sums {
     closed: bool,
     full: bool,
-    last_row: u6, last_column: u4,
+    last_row: u6, last_column: u5,
     last_tile: bool,
 }
 
@@ -158,17 +159,17 @@ pub struct State {
     has_low: bool, low: Beat,
     job: Job,
     // Reads. Counts the bursts that have not finished.
-    read: Read, reads: u10,
+    read: Read, reads: u11,
     weights: Stream, acts: Stream,
     // MACs, which finish in order
-    weight_bank: u1, act_bank: u1, sum_bank: u1, block: u5, column: u4,
-    pending: Pending[16], oldest: u4, in_flight: u5,
+    weight_bank: u1, act_bank: u1, sum_bank: u1, block: u5, column: u5,
+    pending: Pending[MAX_MACS], oldest: u4, in_flight: u5,
     sums: Sums[2],
     // Writes
     word: Place, has_word: bool, split: bool, aw_done: bool, w_done: bool,
     c_tile: u64, c_row: u64, c_word: u64,
     responses: u6,
-    pad: uN[1472],
+    pad: uN[1439],
 }
 
 // Starts reading the first descriptor of a queue. TC engines keep queues in DDR4.
@@ -178,7 +179,7 @@ fn fetch<TC: bool>(queue_base: u64, count: u32, slot: Slot) -> State {
         let read = Read {
             valid: true, addr: queue_base, two_beats: true, id: u3:0, sharers: slot.engines as u6
         };
-        State { phase: LOAD, read, reads: u10:1, queue_base, count, ..zero!<State>() }
+        State { phase: LOAD, read, reads: u11:1, queue_base, count, ..zero!<State>() }
     } else {
         State { phase: ERROR, ..zero!<State>() }
     }
@@ -346,7 +347,7 @@ fn next_read<WEIGHTS: bool>(
     };
     let bank = Bank {
         requested: ends_bank,
-        last_column: if WEIGHTS { s.index as u4 } else { u4:0 },
+        last_column: if WEIGHTS { s.index as u5 } else { u5:0 },
         last_block: if last_segment { (job.blocks - u32:1) as u5 } else { u5:31 },
         odd: if WEIGHTS { is_odd(s.tile.addr) } else { first_odd },
         first_segment: segment == u32:0, last_segment,
@@ -383,10 +384,10 @@ fn request(s: State, arready: bool, slot: Slot, settings: Settings) -> State {
         State { read: Read { valid: false, ..s.read }, ..s }
     } else if weights && !(acts && s.read.id as u1 as bool) {
         let (weights, read) = next_read<true>(s.weights, s.job, slot, settings);
-        State { weights, read, reads: s.reads + u10:1, ..s }
+        State { weights, read, reads: s.reads + u11:1, ..s }
     } else {
         let (acts, read) = next_read<false>(s.acts, s.job, slot, settings);
-        State { acts, read, reads: s.reads + u10:1, ..s }
+        State { acts, read, reads: s.reads + u11:1, ..s }
     }
 }
 
@@ -398,11 +399,11 @@ fn receive(s: Stream, step: Vector, id: u3, last: bool) -> (Stream, bool) {
     let odd = bank.odd ^ ((bank.fill_column as u1) & is_odd(step.addr)) ^ (bank.fill_block as u1);
     let ends_vector = bank.fill_block == bank.last_block;
     let filled = if is_scales {
-        Bank { scales: bank.scales + u5:1, ..bank }
+        Bank { scales: bank.scales + u6:1, ..bank }
     } else {
         Bank {
             full: ends_vector && bank.requested && bank.fill_column == bank.last_column,
-            fill_column: bank.fill_column + (ends_vector as u4),
+            fill_column: bank.fill_column + (ends_vector as u5),
             fill_block: if ends_vector { u5:0 } else { bank.fill_block + u5:1 },
             ..bank
         }
@@ -412,7 +413,7 @@ fn receive(s: Stream, step: Vector, id: u3, last: bool) -> (Stream, bool) {
 }
 
 fn is_ready(bank: Bank) -> bool {
-    bank.full && bank.scales == (bank.last_column as u5) + u5:1
+    bank.full && bank.scales == (bank.last_column as u6) + u6:1
 }
 
 fn free_bank(s: Stream, bank: u1) -> Stream {
@@ -424,7 +425,7 @@ fn free_bank(s: Stream, bank: u1) -> Stream {
 fn can_issue(s: State) -> bool {
     let weights = s.weights.banks[s.weight_bank];
     is_ready(weights) && is_ready(s.acts.banks[s.act_bank]) && !s.sums[s.sum_bank].closed && !s.failed &&
-    s.in_flight <= weights.last_column as u5
+    s.in_flight <= weights.last_column && s.in_flight < MAX_MACS as u5
 }
 
 fn mac_place(s: State) -> Place {
@@ -444,7 +445,7 @@ fn issue(s: State, settings: Settings) -> State {
         last_tile: acts.last_tile
     };
     State {
-        column: if ends_block { u4:0 } else { s.column + u4:1 },
+        column: if ends_block { u5:0 } else { s.column + u5:1 },
         block: if ends_acts { u5:0 } else { s.block + (ends_block as u5) },
         act_bank: if ends_acts { next_bank(s.act_bank, settings) } else { s.act_bank },
         acts: if ends_acts { free_bank(s.acts, s.act_bank) } else { s.acts },
@@ -496,12 +497,12 @@ fn next_word(s: State, settings: Settings) -> State {
     let next_tile = if sums.last_tile { s.c_tile + tile_bytes } else { s.c_tile };
     if s.word.column != sums.last_column {
         State {
-            word: Place { column: s.word.column + u4:1, ..s.word },
+            word: Place { column: s.word.column + u5:1, ..s.word },
             c_word: s.c_word + WORD_BYTES, ..s
         }
     } else if s.word.row != sums.last_row {
         State {
-            word: Place { row: s.word.row + u6:1, column: u4:0, ..s.word },
+            word: Place { row: s.word.row + u6:1, column: u5:0, ..s.word },
             c_row: next_row, c_word: next_row, ..s
         }
     } else {
@@ -577,7 +578,7 @@ fn step<TC: bool>(
         fill_weight_scales: filling && to_weights && fill_scales,
         fill_acts: filling && !to_weights && !fill_scales,
         fill_act_scales: filling && !to_weights && fill_scales,
-        fill_bank, fill_column: if fill_scales { bank.scales as u4 } else { bank.fill_column },
+        fill_bank, fill_column: if fill_scales { bank.scales as u5 } else { bank.fill_column },
         fill_block: bank.fill_block,
         issue: issues,
         from_zero: s.weights.banks[s.weight_bank].first_segment && s.block == u5:0,
@@ -585,12 +586,12 @@ fn step<TC: bool>(
         result_place: s.pending[s.oldest].place,
         word_place: moved.word,
     };
-    let moved = State { reads: moved.reads - ((bus.rvalid && bus.rlast) as u10), ..moved };
+    let moved = State { reads: moved.reads - ((bus.rvalid && bus.rlast) as u11), ..moved };
     let (weights, weights_ok) = receive(moved.weights, s.job.columns.step, bus.rid, bus.rlast);
     let (acts, acts_ok) = receive(moved.acts, s.job.rows.step, bus.rid, bus.rlast);
     let read_failed = bus.rvalid && bus.rresp != u2:0;
 
-    let idle = !s.read.valid && s.reads == u10:0 && s.in_flight == u5:0 && !s.has_word &&
+    let idle = !s.read.valid && s.reads == u11:0 && s.in_flight == u5:0 && !s.has_word &&
                s.responses == u6:0;
     let job_done = !s.weights.active && !s.acts.active &&
                    !s.weights.banks[u1:0].requested && !s.weights.banks[u1:1].requested &&
@@ -659,7 +660,7 @@ fn load(low: Beat, high: Beat) -> State {
     let first = MasterIn { rvalid: true, rdata: low, ..zero!<MasterIn>() };
     let last = MasterIn { rvalid: true, rdata: high, rlast: true, ..zero!<MasterIn>() };
     let s = State {
-        phase: LOAD, reads: u10:1, queue_base: u64:64, count: u32:2, ..zero!<State>()
+        phase: LOAD, reads: u11:1, queue_base: u64:64, count: u32:2, ..zero!<State>()
     };
     let (s, _, _, _) = tc_step(s, zero!<Command>(), first);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), last);
@@ -707,7 +708,7 @@ fn test_queue_advances_until_the_last_job() {
 fn test_error_waits_for_the_bus_and_the_mac() {
     let nothing = zero!<MasterIn>();
     let busy = State {
-        phase: RUN, reads: u10:1, responses: u6:1, in_flight: u5:1, ..zero!<State>()
+        phase: RUN, reads: u11:1, responses: u6:1, in_flight: u5:1, ..zero!<State>()
     };
     let bad = MasterIn { bvalid: true, bresp: u2:2, ..nothing };
     let (s, _, _, _) = tc_step(busy, zero!<Command>(), bad);
@@ -715,7 +716,7 @@ fn test_error_waits_for_the_bus_and_the_mac() {
     let last = MasterIn { rvalid: true, rlast: true, ..nothing };
     let (s, _, _, _) = tc_step(s, zero!<Command>(), last);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), nothing);
-    assert_eq((s.phase, s.reads, s.in_flight), (RUN, u10:0, u5:1));
+    assert_eq((s.phase, s.reads, s.in_flight), (RUN, u11:0, u5:1));
     let (s, _, _, _) = tc_engine(s, zero!<Command>(), ALONE, SETTINGS, true, nothing, true, u24:0);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), nothing);
     let (s, status, _, _) = tc_step(s, zero!<Command>(), nothing);
@@ -759,7 +760,7 @@ fn test_rejects_bad_descriptors() {
 
 #[test]
 fn test_fetch_error_drains_the_burst() {
-    let s = State { phase: LOAD, reads: u10:1, count: u32:1, ..zero!<State>() };
+    let s = State { phase: LOAD, reads: u11:1, count: u32:1, ..zero!<State>() };
     let bad = MasterIn { rvalid: true, rresp: u2:2, ..zero!<MasterIn>() };
     let (s, _, _, _) = tc_step(s, zero!<Command>(), bad);
     let (s, _, _, _) = tc_step(s, zero!<Command>(), zero!<MasterIn>());
@@ -833,7 +834,7 @@ fn check_sharers<ENGINES: u32>(n: u32, unit_bits: u32) {
             blocks: u32:1, rows, columns, least: share.least, more: share.more, ..zero!<Job>()
         };
         let acts = begin_stream(rows, columns);
-        for (pass, ()) in u32:0..u32:66 {
+        for (pass, ()) in u32:0..u32:1056 / TILE_COLUMNS {
             let done = pass * TILE_COLUMNS;
             if done < share.count {
                 let taking = for (other, taking) in u32:0..ENGINES {
@@ -851,7 +852,7 @@ fn check_sharers<ENGINES: u32>(n: u32, unit_bits: u32) {
 #[test]
 fn test_sharers_are_the_engines_with_a_tile_left() {
     for (n, ()) in u32[8]:[1, 31, 32, 33, 129, 515, 1024, 1056] {
-        for (unit_bits, ()) in u32[2]:[0, 4] {
+        for (unit_bits, ()) in u32[2]:[0, 5] {
             check_sharers<u32:1>(n, unit_bits);
             check_sharers<u32:5>(n, unit_bits);
             check_sharers<u32:32>(n, unit_bits);
@@ -863,19 +864,19 @@ fn test_sharers_are_the_engines_with_a_tile_left() {
 
 #[test]
 fn test_engines_that_split_the_columns_share_the_rows() {
-    // Four engines split 131 columns. Only the first three have columns in a third tile.
+    // Four engines split 131 columns. Only the first three have columns in a second tile.
     let shape = u32:4 * u32:32 + u32:3 ++ u32:1 ++ u32:0 ++ GEMM;
     let slot = Slot { index: u32:1, engines: u32:4 };
     let s = State { phase: LOAD, count: u32:1, ..zero!<State>() };
     let s = begin_job<true>(s, (u32:1 as uN[128]) ++ shape, Beat:0, slot);
     let (_, read) = next_read<true>(s.weights, s.job, slot, SETTINGS);
     assert_eq(read.sharers, u6:0);
-    let sharers = for (i, sharers) in u32:0..u32:3 {
+    let sharers = for (i, sharers) in u32:0..u32:2 {
         let acts = Stream { others_left: s.acts.others_left - i * TILE_COLUMNS, ..s.acts };
         let (_, read) = next_read<false>(acts, s.job, slot, SETTINGS);
         update(sharers, i, read.sharers)
-    }(u6[3]:[0, ...]);
-    assert_eq(sharers, u6[3]:[4, 4, 3]);
+    }(u6[2]:[0, ...]);
+    assert_eq(sharers, u6[2]:[4, 3]);
 }
 
 fn check_shares<ENGINES: u32>(m: u32, n: u32, most: u32) {
@@ -904,6 +905,42 @@ fn test_engine_without_a_share_skips_the_job() {
     let s = begin_job<true>(s, LOW, HIGH, slot);
     assert_eq((s.phase, s.queue_base, s.count), (LOAD, u64:128, u32:1));
     assert_eq(begin_job<true>(s, LOW, HIGH, slot).phase, DONE);
+}
+
+#[test]
+fn test_at_most_16_macs_run_at_once() {
+    // Both banks of operands are full, and no result comes back.
+    let weights = Bank {
+        requested: true, full: true, last_column: u5:31, scales: u6:32, ..zero!<Bank>()
+    };
+    let acts = Bank { full: true, scales: u6:1, ..zero!<Bank>() };
+    let s = State {
+        phase: RUN,
+        weights: Stream { banks: [weights, zero!<Bank>()], ..zero!<Stream>() },
+        acts: Stream { banks: [acts, zero!<Bank>()], ..zero!<Stream>() },
+        ..zero!<State>()
+    };
+    let (s, issued) = for (_, (s, issued)) in u32:0..u32:20 {
+        let (s, _, _, buffers) = tc_step(s, zero!<Command>(), zero!<MasterIn>());
+        (s, issued + buffers.issue as u32)
+    }((s, u32:0));
+    assert_eq((issued, s.in_flight), (u32:16, u5:16));
+}
+
+#[test]
+fn test_counts_the_bursts_of_two_full_banks() {
+    // One row by 64 columns of 32 blocks. A and B start in the second half of a 64-byte line, so
+    // each vector takes 17 bursts of data and one of scales.
+    let shape = u32:1024 ++ u32:64 ++ u32:1 ++ u32:0 ++ GEMM;
+    let low = (u64:32 as uN[64]) ++ (u32:0 ++ shape);
+    let high = u64:0 ++ u64:0 ++ u64:0 ++ u64:32;
+    let s = load(low, high);
+    let ready = MasterIn { arready: true, ..zero!<MasterIn>() };
+    let s = for (_, s) in u32:0..u32:1200 {
+        let (s, _, _, _) = tc_step(s, zero!<Command>(), ready);
+        s
+    }(s);
+    assert_eq((s.read.valid, s.reads), (false, u11:1188));
 }
 
 #[test]

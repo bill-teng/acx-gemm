@@ -68,19 +68,19 @@
   // Weights, activations and partial sums each have one or two banks. With two, the engine fills
   // one while the MAC uses the other.
   wire fill_weights, fill_weight_scales, fill_acts, fill_act_scales, fill_bank;
-  wire [3:0] fill_column;
+  wire [4:0] fill_column;
   wire [4:0] fill_block;
   wire issue, from_zero, weight_bank, act_bank;
   wire [4:0] block;
-  wire [10:0] place, result_place, word_place;
+  wire [11:0] place, result_place, word_place;
   wire result_valid;
   wire [23:0] result;
-  reg [255:0] weights [0:BANKS*512-1];
-  reg [255:0] weight_scales [0:BANKS*16-1];
+  reg [255:0] weights [0:BANKS*1024-1];
+  reg [255:0] weight_scales [0:BANKS*32-1];
   reg [255:0] acts [0:BANKS*32-1];
   reg [255:0] act_scales [0:BANKS-1];
-  reg [23:0] sums0 [0:TILE_ROWS*16-1];
-  reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*16 : 1)-1];
+  reg [23:0] sums0 [0:TILE_ROWS*32-1];
+  reg [23:0] sums1 [0:(BANKS == 2 ? TILE_ROWS*32 : 1)-1];
   reg [255:0] a, b, a_scales, b_scales;
   reg [23:0] sum0, sum1;
   reg [4:0] mac_block;
@@ -92,18 +92,18 @@
     if (fill_weight_scales) weight_scales[{fill_bank, fill_column}] <= rdata;
     if (fill_acts) acts[{fill_bank, fill_block}] <= rdata;
     if (fill_act_scales) act_scales[fill_bank] <= rdata;
-    if (result_valid && !result_place[10]) sums0[result_place[9:0]] <= result;
-    if (result_valid && result_place[10]) sums1[result_place[9:0]] <= result;
-    b <= weights[{weight_bank, place[3:0], block}];
-    b_scales <= weight_scales[{weight_bank, place[3:0]}];
+    if (result_valid && !result_place[11]) sums0[result_place[10:0]] <= result;
+    if (result_valid && result_place[11]) sums1[result_place[10:0]] <= result;
+    b <= weights[{weight_bank, place[4:0], block}];
+    b_scales <= weight_scales[{weight_bank, place[4:0]}];
     a <= acts[{act_bank, block}];
     a_scales <= act_scales[act_bank];
-    sum0 <= sums0[issue && !place[10] ? place[9:0] : word_place[9:0]];
-    sum1 <= sums1[issue && place[10] ? place[9:0] : word_place[9:0]];
+    sum0 <= sums0[issue && !place[11] ? place[10:0] : word_place[10:0]];
+    sum1 <= sums1[issue && place[11] ? place[10:0] : word_place[10:0]];
     mac_block <= block;
-    mac_bank <= place[10];
+    mac_bank <= place[11];
     mac_from_zero <= from_zero;
-    word_bank <= word_place[10];
+    word_bank <= word_place[11];
   end
   /* verilator lint_on WIDTHTRUNC */
   wire [7:0] sa = a_scales[8*mac_block +: 8];
