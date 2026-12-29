@@ -1,10 +1,10 @@
 // AXI4 signals between a master and memory, named as on the bus. IDs, sizes and other fixed fields
 // are tied off in Verilog. Every write is a single beat.
 
-pub struct MasterIn {
+pub struct Reply<BITS: u32> {
     arready: bool,
     rvalid: bool,
-    rdata: uN[256],
+    rdata: uN[BITS],
     rresp: u2,
     rlast: bool,
     awready: bool,
@@ -12,6 +12,8 @@ pub struct MasterIn {
     bvalid: bool,
     bresp: u2,
 }
+
+pub type MasterIn = Reply<u32:256>;
 
 pub struct MasterOut {
     arvalid: bool,

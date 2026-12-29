@@ -1,4 +1,6 @@
-"""Scalar model of the README's MAC arithmetic, using only Python integers."""
+"""Scalar model of the README's MAC arithmetic, using only exact Python numbers."""
+
+from fractions import Fraction
 
 NAN = 0x7FC000
 INF = 0x7F8000
@@ -14,15 +16,11 @@ def _pack(value: int, exponent: int) -> int:
         return 0
     sign, magnitude = (value < 0) << 23, abs(value)
     shift = magnitude.bit_length() - (FRACTION_BITS + 1)
-    if shift > 0:
-        quotient, rest = divmod(magnitude, 1 << shift)
-        half = 1 << (shift - 1)
-        quotient += rest > half or (rest == half and quotient & 1)
-    else:
-        quotient = magnitude << -shift
-    if quotient >> (FRACTION_BITS + 1):
-        quotient, shift = quotient >> 1, shift + 1
-    biased = exponent + shift + FRACTION_BITS + BIAS
+    # round() takes a tie to the even neighbor.
+    quotient = round(magnitude / Fraction(2) ** shift)
+    # Rounding up to a power of two adds one to the exponent, and leaves the fraction zero.
+    carry = quotient >> (FRACTION_BITS + 1)
+    biased = exponent + shift + carry + FRACTION_BITS + BIAS
     if biased <= 0:
         return 0
     if biased >= MAX_EXPONENT:

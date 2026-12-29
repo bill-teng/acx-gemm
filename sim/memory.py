@@ -1,5 +1,7 @@
 """Simulated AXI4 memory. One clock step samples both sides before rising."""
 
+from itertools import batched
+
 from cocotb.triggers import FallingEdge, Timer
 
 AXI_SIZE = 5
@@ -12,27 +14,8 @@ STALL_PROBABILITY = 0.35
 
 
 async def tick(d):
-    if isinstance(d, Port):
-        await FallingEdge(d.dut.clk)
-        await Timer(100, unit="ps")
-        return
-    if hasattr(d, "mlp_clk"):
-        # Dual-clock 2:1 ratio: clk at 300 MHz (3332 ps), mlp_clk at 600 MHz (1666 ps).
-        d.clk.value = 1
-        d.mlp_clk.value = 1
-        await Timer(833, unit="ps")
-        d.mlp_clk.value = 0
-        await Timer(833, unit="ps")
-        d.clk.value = 0
-        d.mlp_clk.value = 1
-        await Timer(833, unit="ps")
-        d.mlp_clk.value = 0
-        await Timer(833, unit="ps")
-        return
-    d.clk.value = 1
-    await Timer(1, unit="ns")
-    d.clk.value = 0
-    await Timer(1, unit="ns")
+    await FallingEdge(d.clk)
+    await Timer(100, unit="ps")
 
 
 class Port:
@@ -81,14 +64,14 @@ class Memory:
         self.fault, self.sample = fault, sample
         self.end = OPERANDS
         self.regions = []
-        self.c = bytearray(3 * rows * cols)
-        self.written = bytearray(3 * rows * cols)
+        # None marks a byte that is not written yet.
+        self.c = [None] * (3 * rows * cols)
 
-    def add(self, data, vectors, total):
+    def add(self, data, total):
         """Store the first vectors of an operand, leave room for all, and return its address."""
         address = self.end
-        self.regions.append((address, data))
-        self.end += len(data) // vectors * total
+        self.regions.append((address, data.numpy().ravel()))
+        self.end += data.size(1) * total
         return address
 
     def add_queue(self, queue):
@@ -108,22 +91,18 @@ class Memory:
 
     def write(self, address, data, strobe):
         """Store the enabled bytes of one beat. Each byte of C is written once."""
-        for off, byte in enumerate(data.to_bytes(BEAT_BYTES, "little")):
+        for off in range(strobe.bit_length()):
             if strobe >> off & 1:
                 row, byte_index = divmod(address + off - self.end, 3 * self.n)
                 assert 0 <= row < self.rows and byte_index < 3 * self.cols
                 index = row * self.cols * 3 + byte_index
-                assert not self.written[index]
-                self.c[index] = byte
-                self.written[index] = 1
+                assert self.c[index] is None
+                self.c[index] = data >> 8 * off & 0xFF
 
     def words(self):
         """Return C, which must be complete."""
-        assert all(self.written)
-        return [
-            int.from_bytes(self.c[i : i + 3], "little")
-            for i in range(0, len(self.c), 3)
-        ]
+        assert None not in self.c
+        return [int.from_bytes(word, "little") for word in batched(self.c, 3)]
 
 
 def check_held(v, held):
@@ -133,12 +112,11 @@ def check_held(v, held):
         ("aw", ("awaddr",)),
         ("w", ("wdata", "wstrb")),
     ):
-        if ch in held:
-            assert v(ch + "valid") and held[ch] == tuple(map(v, fields))
+        prev = held.pop(ch, None)
+        if prev is not None:
+            assert v(ch + "valid") and prev == tuple(map(v, fields))
         if v(ch + "valid") and not v(ch + "ready"):
             held[ch] = tuple(map(v, fields))
-        else:
-            held.pop(ch, None)
 
 
 def read_burst(v, end):
@@ -198,7 +176,7 @@ async def serve(d, port, memory, rng, timeout):
         if d.done.value:
             assert bool(d.error.value) == bool(memory.fault)
             assert not reads and not response and aw is None and wd is None
-            await tick(port)
+            await tick(d)
             return cycle + 1, rd_bytes, wr_bytes
         check_held(v, held)
         if v("arvalid") and v("arready"):
@@ -212,19 +190,14 @@ async def serve(d, port, memory, rng, timeout):
         if v("wvalid") and v("wready"):
             assert v("wlast")
             wd = v("wdata"), v("wstrb")
-        sampled = False
         if response and v("bready"):
-            sampled = memory.sample and all(memory.written)
             response = False
         if aw is not None and wd is not None and allow():
             memory.write(aw, *wd)
             wr_bytes += BEAT_BYTES
             response = True
             aw = wd = None
-        await tick(port)
-        if sampled:
-            d.rst.value = 1
-            await tick(port)
-            d.rst.value = 0
+        await tick(d)
+        if memory.sample and not response and None not in memory.c:
             return cycle + 1, rd_bytes, wr_bytes
     raise AssertionError(f"timeout after {timeout} cycles")

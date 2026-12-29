@@ -51,9 +51,7 @@ fn fp24_add(x: u24, y: u24) -> u24 {
 }
 
 pub fn mac(a: uN[256], b: uN[256], sa: u8, sb: u8, acc: u24) -> u24 {
-    let sum = for (i, partial): (u32, s21) in u32:0..u32:32 {
-        let x = (a >> (i * u32:8)) as s8;
-        let y = (b >> (i * u32:8)) as s8;
+    let sum = for ((x, y), partial) in array_rev(zip(a as s8[32], b as s8[32])) {
         let product = (x as s16) * (y as s16);
         partial + (product as s21)
     }(s21:0);

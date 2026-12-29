@@ -22,7 +22,7 @@ class Memories:
     """GDDR6 holds B, and DDR4 holds the queue, A, the scales and C.
 
     `ddr` lists the name, address and bytes of each buffer in DDR4. `b` is the address,
-    bytes, M and N of B, and `c` the addresses of C.
+    bytes, M and N of B, and `c` the Memory that holds C.
     """
 
     def __init__(self, d, rng, ddr, b, c):
@@ -33,7 +33,6 @@ class Memories:
         self.sent = set()
         self.aw = self.wd = None
         self.response = False
-        self.written = {}
         self.touched = [0] * NAPS
         self.counts = dict.fromkeys(("queue", "a", "sa", "sb", "b"), 0)
         # How often the two readers of a core ask together, and the second is answered first
@@ -57,31 +56,26 @@ class Memories:
             self.sent.add(i)
             valid |= 1 << i
             data |= word << (i * 256)
-        d.rdata.value = data & ((1 << DATA_BITS) - 1)
-        d.rvalid.value = valid & ((1 << NAPS) - 1)
+        d.dc_rdata.value, d.rdata.value = divmod(data, 1 << DATA_BITS)
+        d.dc_rvalid.value, d.rvalid.value = divmod(valid, 1 << NAPS)
         d.rlast.value = (1 << NAPS) - 1
-        d.dc_rdata.value = data >> DATA_BITS
-        d.dc_rvalid.value = valid >> NAPS
         d.dc_rlast.value = 1
 
     def finish_reads(self):
         """Drop the beats that the array accepts."""
-        valid = self.get("rvalid")
         accepts = self.get("rready") | (self.get("dc_rready") << NAPS)
         for i in list(self.sent):
             if field(accepts, i):
                 del self.pending[i]
                 self.sent.remove(i)
             elif i < NAPS and i % 2:
-                self.early += i - 1 in self.pending and not field(valid, i - 1)
+                self.early += i - 1 in self.pending and i - 1 not in self.sent
 
     def read_gddr(self, cycle):
         """Accept the reads of B. Nothing may be written to GDDR6."""
         assert not (self.get("awvalid") | self.get("wvalid"))
         requests = self.get("arvalid") & self.get("arready")
-        if not requests:
-            return
-        assert self.get("arlen") == 0
+        assert not requests or self.get("arlen") == 0
         addresses = self.get("araddr")
         base, b, m, n = self.b
         for i in range(NAPS):
@@ -123,7 +117,7 @@ class Memories:
         self.pending[NAPS] = (int.from_bytes(line, "little"), cycle + 2)
 
     def write_ddr(self):
-        """Accept writes to DDR4. Each byte of C is written once."""
+        """Accept writes to DDR4, which must all go to C."""
         if self.response and self.get("dc_bready"):
             self.response = False
         if self.get("dc_awvalid") and self.get("dc_awready"):
@@ -134,12 +128,7 @@ class Memories:
             assert self.wd is None
             self.wd = (self.get("dc_wdata"), self.get("dc_wstrb"))
         if self.aw is not None and self.wd is not None:
-            word, enable = self.wd
-            for off in range(DC_BYTES):
-                if field(enable, off):
-                    address = self.aw + off
-                    assert address not in self.written and address in self.c
-                    self.written[address] = field(word, off, 8)
+            self.c.write(self.aw, *self.wd)
             self.response = True
             self.aw = self.wd = None
 

@@ -61,61 +61,40 @@
 );
   reg [4095:0] state;
   wire [4095:0] next_state;
-  wire [23:0] result;
   always @(posedge clk) state <= rst ? 4096'b0 : next_state;
 `ifdef GEMM_CLOCKED
   wire valid, launch;
   reg req_toggle;
-  always @(posedge clk) begin
-    if (rst) req_toggle <= 1'b0;
-    else if (launch) req_toggle <= ~req_toggle;
-  end
   reg req_mlp_d1, req_mlp_d2;
-  always @(posedge mlp_clk) begin
-    if (rst) begin
-      req_mlp_d1 <= 1'b0;
-      req_mlp_d2 <= 1'b0;
-    end else begin
-      req_mlp_d1 <= req_toggle;
-      req_mlp_d2 <= req_mlp_d1;
-    end
-  end
   wire mac_in_valid = req_mlp_d1 ^ req_mlp_d2;
   wire mac_out_valid;
   wire [23:0] mac_out;
-  mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
-    .a(state[4095:3840]), .b(state[3839:3584]), .sa(state[3583:3576]), .sb(state[3575:3568]),
-    .acc(state[3567:3544]), .out(mac_out));
   reg resp_toggle;
   reg [23:0] resp_data;
   always @(posedge mlp_clk) begin
-    if (rst) begin
-      resp_toggle <= 1'b0;
-      resp_data <= 24'b0;
-    end else if (mac_out_valid) begin
-      resp_toggle <= ~resp_toggle;
-      resp_data <= mac_out;
-    end
+    req_mlp_d1 <= rst ? 1'b0 : req_toggle;
+    req_mlp_d2 <= rst ? 1'b0 : req_mlp_d1;
+    resp_toggle <= rst ? 1'b0 : resp_toggle ^ mac_out_valid;
+    if (rst) resp_data <= 24'b0;
+    else if (mac_out_valid) resp_data <= mac_out;
   end
   reg resp_clk_d1, resp_clk_d2;
-  reg [23:0] resp_data_clk;
+  reg [23:0] result;
   always @(posedge clk) begin
-    if (rst) begin
-      resp_clk_d1 <= 1'b0;
-      resp_clk_d2 <= 1'b0;
-      resp_data_clk <= 24'b0;
-    end else begin
-      resp_clk_d1 <= resp_toggle;
-      resp_clk_d2 <= resp_clk_d1;
-      resp_data_clk <= resp_data;
-    end
+    req_toggle <= rst ? 1'b0 : req_toggle ^ launch;
+    resp_clk_d1 <= rst ? 1'b0 : resp_toggle;
+    resp_clk_d2 <= rst ? 1'b0 : resp_clk_d1;
+    result <= rst ? 24'b0 : resp_data;
   end
   assign valid = resp_clk_d1 ^ resp_clk_d2;
-  assign result = resp_data_clk;
+  mac arithmetic(.clk(mlp_clk), .rst(rst), .in_valid(mac_in_valid), .out_valid(mac_out_valid),
+    .out(mac_out),
 `else
-  mac arithmetic(.a(state[4095:3840]), .b(state[3839:3584]),
-    .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]), .out(result));
+  wire [23:0] result;
+  mac arithmetic(.out(result),
 `endif
+    .a(state[4095:3840]), .b(state[3839:3584]),
+    .sa(state[3583:3576]), .sb(state[3575:3568]), .acc(state[3567:3544]));
   engine control(.state(state), .cmd({start, queue_base, count}), .slot({INDEX, ENGINES}), .all_done(all_done), .bus({arready, rvalid, rdata, rresp, rlast, awready, wready, bvalid, bresp}),
     .result(result),
 `ifdef GEMM_CLOCKED

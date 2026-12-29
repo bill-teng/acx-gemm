@@ -20,10 +20,9 @@ include(cmake/Sim.cmake)
 
 # Each file starts with the macros that select its variant of gemm.v.in, so tools need no extra flags.
 function(configure_gemm output)
-  set(GEMM_DEFINES "")
-  foreach(variant IN LISTS ARGN)
-    string(APPEND GEMM_DEFINES "`define GEMM_${variant}\n")
-  endforeach()
+  list(TRANSFORM ARGN PREPEND "`define GEMM_")
+  list(TRANSFORM ARGN APPEND "\n")
+  list(JOIN ARGN "" GEMM_DEFINES)
   configure_file(rtl/gemm.v.in "${output}" @ONLY)
 endfunction()
 
@@ -55,56 +54,49 @@ set(AXI_PORTS 4 CACHE STRING "Independent GEMM engines with AXI4 masters")
 if(NOT AXI_PORTS MATCHES "^([1-9]|1[0-6])$")
   message(FATAL_ERROR "AXI_PORTS must be 1..16")
 endif()
-set(export_dir "${CMAKE_BINARY_DIR}/handoff")
-configure_file(rtl/array.v.in "${export_dir}/array.sv" @ONLY)
 file(GLOB export_scripts "${CMAKE_SOURCE_DIR}/fpga/vp815/*")
-set(export_stamp "${export_dir}/.stamp")
 set(MAC_STAGES 4 CACHE STRING "Clocked XLS arithmetic stages for synthesis")
 set(VENDOR_MAC "" CACHE FILEPATH "Optional self-contained clocked vendor MAC Verilog")
 set(clocked "${CMAKE_BINARY_DIR}/clocked")
-if(VERILATOR)
-  set(HANDOFF_LINT COMMAND "${VERILATOR}" --lint-only -Wno-fatal --top-module gemm_array
-    "${export_dir}/array.sv" "${export_dir}/gemm.sv" "${export_dir}/mac.sv" "${export_dir}/engine.sv")
-endif()
-add_custom_command(
-  OUTPUT "${export_stamp}"
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "${export_dir}"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${export_scripts} "${export_dir}"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${clocked}/mac.sv" "${clocked}/engine.sv" "${clocked}/gemm.sv" "${export_dir}"
-  ${HANDOFF_LINT}
-  COMMAND "${CMAKE_COMMAND}" -E touch "${export_stamp}"
-  DEPENDS ${export_scripts} "${export_dir}/array.sv" "${clocked}/mac.sv" "${clocked}/engine.sv" "${clocked}/gemm.sv"
-  COMMENT "Exporting the synthesis handoff"
-  VERBATIM)
-add_custom_target(handoff ALL DEPENDS "${export_stamp}")
+set(clocked_rtl "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv")
 
 xls_compile(SOURCE dslx/core/engine.x OUTPUT "${clocked}/engine.sv" TOP scheduled)
 xls_compile(SOURCE dslx/math/mac.x OUTPUT "${clocked}/mac.sv" PIPELINE_STAGES ${MAC_STAGES})
 configure_gemm("${clocked}/gemm.sv" CLOCKED)
-add_custom_target(pipeline DEPENDS "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv")
-add_dependencies(handoff pipeline)
+add_custom_target(pipeline DEPENDS ${clocked_rtl})
+
+function(export_array name dir template)
+  configure_file("rtl/${template}.v.in" "${dir}/array.sv" @ONLY)
+  cmake_parse_arguments(E "" "COMMENT" "COPY;RTL;LINT_ARGS" ${ARGN})
+  if(VERILATOR)
+    set(lint COMMAND "${VERILATOR}" --lint-only ${E_LINT_ARGS} --top-module gemm_array ${E_RTL} ${E_COPY})
+  endif()
+  add_custom_command(
+    OUTPUT "${dir}/.stamp"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${export_scripts} ${E_COPY} "${dir}"
+    ${lint}
+    COMMAND "${CMAKE_COMMAND}" -E touch "${dir}/.stamp"
+    DEPENDS ${export_scripts} ${E_COPY} ${E_RTL}
+    COMMENT "${E_COMMENT}"
+    VERBATIM)
+  add_custom_target(${name} ALL DEPENDS "${dir}/.stamp")
+  add_dependencies(${name} pipeline)
+endfunction()
+
+set(export_dir "${CMAKE_BINARY_DIR}/handoff")
+export_array(handoff "${export_dir}" array
+  RTL "${export_dir}/array.sv" COPY ${clocked_rtl} LINT_ARGS -Wno-fatal
+  COMMENT "Exporting the synthesis handoff")
+
 add_sim(NAME gemm_array TOP gemm_array MODULE check_gemm_array RTL_DIR "${rtl}"
-  SOURCES "${export_dir}/array.sv" "${clocked}/engine.sv" "${clocked}/mac.sv" "${clocked}/gemm.sv"
+  SOURCES "${export_dir}/array.sv" ${clocked_rtl}
   VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS handoff pipeline)
 add_sim(NAME clocked TOP gemm MODULE check_gemm RTL_DIR "${clocked}"
-  SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${clocked}/mac.sv" VERILATOR_ARGS -Wno-fatal
-  TARGET_DEPENDS pipeline)
+  SOURCES ${clocked_rtl} VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline)
 if(VENDOR_MAC)
-  set(vendor_dir "${CMAKE_BINARY_DIR}/vendor")
-  get_filename_component(vendor_mac "${VENDOR_MAC}" NAME)
-  add_custom_command(
-    OUTPUT "${vendor_dir}/${vendor_mac}" "${vendor_dir}/engine.sv" "${vendor_dir}/gemm.sv"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${vendor_dir}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-      "${clocked}/engine.sv" "${clocked}/gemm.sv" "${vendor_dir}"
-    COMMAND "${CMAKE_COMMAND}" -E copy "${VENDOR_MAC}" "${vendor_dir}/${vendor_mac}"
-    DEPENDS pipeline "${clocked}/engine.sv" "${clocked}/gemm.sv" "${VENDOR_MAC}" VERBATIM)
-  add_sim(NAME vendor TOP gemm MODULE check_gemm RTL_DIR "${vendor_dir}"
-    SOURCES "${vendor_dir}/gemm.sv" "${vendor_dir}/engine.sv" "${vendor_dir}/${vendor_mac}"
-    VERILATOR_ARGS -Wno-fatal
-    DEPENDS "${vendor_dir}/gemm.sv" "${vendor_dir}/engine.sv" "${vendor_dir}/${vendor_mac}"
-    EXCLUDE_FROM_ALL)
-  add_dependencies(sim_vendor pipeline)
+  add_sim(NAME vendor TOP gemm MODULE check_gemm RTL_DIR "${CMAKE_BINARY_DIR}/vendor"
+    SOURCES "${clocked}/gemm.sv" "${clocked}/engine.sv" "${VENDOR_MAC}"
+    VERILATOR_ARGS -Wno-fatal TARGET_DEPENDS pipeline EXCLUDE_FROM_ALL)
   add_custom_target(vendor_check
     COMMAND "${Python3_EXECUTABLE}" -m pytest -q "sim/test_sim.py::test_vendor"
       --build-dir "${CMAKE_BINARY_DIR}"
@@ -119,25 +111,10 @@ xls_compile(SOURCE dslx/core/engine.x OUTPUT "${tc_dir}/engine.sv" TOP tc_engine
 xls_compile(SOURCE dslx/core/fabric.x OUTPUT "${tc_dir}/fabric.sv")
 xls_compile(SOURCE dslx/core/ddr4_arbiter.x OUTPUT "${tc_dir}/ddr4_arbiter.sv")
 configure_gemm("${tc_dir}/gemm.sv" CLOCKED TC)
-configure_file(rtl/tc_array.v.in "${tc_dir}/array.sv" @ONLY)
 set(tc_rtl "${tc_dir}/array.sv" "${tc_dir}/fabric.sv" "${tc_dir}/ddr4_arbiter.sv" "${tc_dir}/gemm.sv" "${tc_dir}/engine.sv")
-if(VERILATOR)
-  set(TC_LINT COMMAND "${VERILATOR}" --lint-only --top-module gemm_array
-    ${tc_rtl} "${tc_dir}/mac.sv")
-endif()
-add_custom_command(
-  OUTPUT "${tc_dir}/.stamp"
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "${tc_dir}"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${export_scripts} "${tc_dir}"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${clocked}/mac.sv" "${tc_dir}"
-  ${TC_LINT}
-  COMMAND "${CMAKE_COMMAND}" -E touch "${tc_dir}/.stamp"
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-  DEPENDS ${export_scripts} "${clocked}/mac.sv" ${tc_rtl}
-  COMMENT "Linting the TC${NUM_TC} array"
-  VERBATIM)
-add_custom_target(tc${NUM_TC} ALL DEPENDS "${tc_dir}/.stamp")
-add_dependencies(tc${NUM_TC} pipeline)
+export_array(tc${NUM_TC} "${tc_dir}" tc_array
+  RTL ${tc_rtl} COPY "${clocked}/mac.sv"
+  COMMENT "Linting the TC${NUM_TC} array")
 add_sim(NAME tc${NUM_TC} TOP gemm_array MODULE check_tc RTL_DIR "${tc_dir}" TEST test_tc
   SOURCES ${tc_rtl} "${clocked}/mac.sv"
   VERILATOR_ARGS --no-public-flat-rw --public-depth 1

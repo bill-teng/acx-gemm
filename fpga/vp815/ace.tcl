@@ -12,28 +12,20 @@ foreach name $names {
     lappend rtl $rtl_file
 }
 
-if {[info exists ::env(GEMM_MLP_PERIOD_NS)]} {
-    set mlp_period $::env(GEMM_MLP_PERIOD_NS)
-    if {![string is double -strict $mlp_period] || !($mlp_period > 0 && $mlp_period < Inf)} {
-        error "GEMM_MLP_PERIOD_NS must be a positive finite clock period in ns"
+unset -nocomplain mlp_period period
+foreach {env_name var} {GEMM_MLP_PERIOD_NS mlp_period GEMM_PERIOD_NS period} {
+    if {![info exists ::env($env_name)]} { continue }
+    set value $::env($env_name)
+    if {![string is double -strict $value] || !($value > 0 && $value < Inf)} {
+        error "$env_name must be a positive finite clock period in ns"
     }
-} elseif {[info exists ::env(GEMM_PERIOD_NS)]} {
-    set period $::env(GEMM_PERIOD_NS)
-    if {![string is double -strict $period] || !($period > 0 && $period < Inf)} {
-        error "GEMM_PERIOD_NS must be a positive finite clock period in ns"
-    }
-    set mlp_period [expr {$period / 2.0}]
-} else {
-    # Default dual-clock targets: 600 MHz MLP clock, 300 MHz fabric clock.
-    set mlp_period [expr {1000.0 / 600.0}]
+    set $var $value
 }
-
-if {[info exists ::env(GEMM_PERIOD_NS)]} {
-    set period $::env(GEMM_PERIOD_NS)
-    if {![string is double -strict $period] || !($period > 0 && $period < Inf)} {
-        error "GEMM_PERIOD_NS must be a positive finite clock period in ns"
-    }
-} else {
+if {![info exists mlp_period]} {
+    # Default dual-clock targets: 600 MHz MLP clock, 300 MHz fabric clock.
+    set mlp_period [expr {[info exists period] ? $period / 2.0 : 1000.0 / 600.0}]
+}
+if {![info exists period]} {
     set period [expr {$mlp_period * 2.0}]
 }
 

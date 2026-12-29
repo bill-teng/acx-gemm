@@ -1,7 +1,6 @@
 """Check that the ports of an array divide each job and build one C together."""
 
 import cocotb
-import cocotb.clock
 from check_gemm import check_cycles, execute, reset, shapes
 from memory import Port
 
@@ -11,14 +10,7 @@ CYCLE_LIMITS = {False: 4496, True: 974}
 
 
 async def start(d) -> list[Port]:
-    await reset(d)
-    cocotb.start_soon(
-        cocotb.clock.Clock(d.clk, 3332, unit="ps").start(start_high=False)
-    )
-    if hasattr(d, "mlp_clk"):
-        cocotb.start_soon(
-            cocotb.clock.Clock(d.mlp_clk, 1666, unit="ps").start(start_high=False)
-        )
+    await reset(d, aligned=False)
     shadow = {}
     return [Port(d, i, shadow) for i in range(len(d.arvalid))]
 

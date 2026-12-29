@@ -4,8 +4,9 @@ import random
 
 import acx
 import cocotb
-import cocotb.triggers
 import torch
+from cocotb.clock import Clock
+from cocotb.triggers import gather
 from memory import BEAT_BYTES, DESCRIPTOR_BYTES, QUEUE, Memory, serve, tick
 
 from reference import gemm, quantize
@@ -81,11 +82,11 @@ def share(m: int, n: int, engine: int, engines: int) -> tuple[range, range]:
 
 
 def traffic(
-    rows: range, cols: range, first: int, n: int, k: int, decode: bool
+    rows: range, cols: range, c: int, n: int, k: int, decode: bool
 ) -> tuple[int, int]:
     """Bytes one engine reads and writes for its rows and columns of a job.
 
-    This leaves out the descriptor. The job's C starts at word `first` of a matrix with
+    This leaves out the descriptor. The job's C starts at address `c` in a matrix with
     n columns.
 
     Decode shares each row of A across a tile of columns. Prefill shares each
@@ -103,8 +104,7 @@ def traffic(
     reads = outputs * (blocks + scale_beats) + tiles * blocks + shared_scales
     # An output that crosses a beat boundary needs a second write.
     writes = sum(
-        1
-        + (FP24_BYTES * (first + row * n + col) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
+        1 + ((c + FP24_BYTES * (row * n + col)) % BEAT_BYTES > BEAT_BYTES - FP24_BYTES)
         for row in rows
         for col in cols
     )
@@ -116,9 +116,8 @@ def check_traffic(moved, parts, queue_bytes, memory, k, decode):
     for i, got in enumerate(moved):
         reads, writes = queue_bytes, 0
         for (m, n), bases in parts:
-            first = (bases[-1] - memory.end) // 3
             mine = share(min(m, memory.rows), min(n, memory.cols), i, len(moved))
-            job_reads, job_writes = traffic(*mine, first, memory.n, k, decode)
+            job_reads, job_writes = traffic(*mine, bases[-1], memory.n, k, decode)
             reads += job_reads
             writes += job_writes
         assert got == (reads, writes), (
@@ -135,28 +134,16 @@ def check_cycles(cycles: int, limit: int | None, stalls: bool) -> None:
 
 
 def inputs(rows, k, generator):
-    elements, exponents = bytearray(), bytearray()
+    """Return the elements and scales of random vectors, one per row, padded to whole beats."""
+    parts = []
     batch = max(1, 1048576 // k)
     for first in range(0, rows, batch):
         values, scales = quantize(
             torch.randn(min(batch, rows - first), k, generator=generator)
         )
         scales = torch.nn.functional.pad(scales, (0, -scales.size(-1) % 32))
-        elements.extend(values.numpy().tobytes())
-        exponents.extend(scales.numpy().tobytes())
-    return elements, exponents
-
-
-def expected(a, b, k):
-    """Return C as FP24 words. A and B are the elements and scales from `inputs`."""
-    blocks = (k + 31) // 32
-    stride = (blocks + 31) // 32 * 32
-
-    def tensors(matrix):
-        elements, scales = (torch.frombuffer(x, dtype=torch.uint8) for x in matrix)
-        return elements.reshape(-1, blocks * 32), scales.reshape(-1, stride)[:, :blocks]
-
-    return gemm(*tensors(a), *tensors(b)).reshape(-1).tolist()
+        parts.append((values, scales))
+    return [torch.cat(tensors) for tensors in zip(*parts)]
 
 
 def assert_fp24_equal(got: list[int], want: list[int]) -> None:
@@ -168,20 +155,29 @@ def assert_fp24_equal(got: list[int], want: list[int]) -> None:
     assert not wrong, f"{len(wrong)} of {len(want)} words differ: {wrong[:4]}"
 
 
-def cut(m, n, bases, operands, jobs):
+def cut(m, n, k, bases, jobs):
     """Cut a job into contiguous jobs by row, or by column if it has a single row."""
     a, b, sa, sb, c = bases
+    step, scale_step = 32 * -(-k // 32), 32 * -(-k // 1024)
     for i in range(jobs):
         lo, hi = (edge * (n if m == 1 else m) // jobs for edge in (i, i + 1))
         if m == 1:
-            step_b, step_sb = len(operands[1]) // n, len(operands[3]) // n
-            yield (1, hi - lo), (a, b + lo * step_b, sa, sb + lo * step_sb, c + 3 * lo)
+            yield (1, hi - lo), (a, b + lo * step, sa, sb + lo * scale_step, c + 3 * lo)
         else:
-            step_a, step_sa = len(operands[0]) // m, len(operands[2]) // m
             yield (
                 (hi - lo, n),
-                (a + lo * step_a, b, sa + lo * step_sa, sb, c + 3 * n * lo),
+                (a + lo * step, b, sa + lo * scale_step, sb, c + 3 * n * lo),
             )
+
+
+async def submit(d, queue_base, count):
+    """Start a queue, and return after the clock edge that accepts it."""
+    assert d.ready.value
+    d.queue_base.value = queue_base
+    d.count.value = count
+    d.start.value = 1
+    await tick(d)
+    d.start.value = 0
 
 
 async def execute(
@@ -211,13 +207,13 @@ async def execute(
     b, sb = inputs(cols, k, gen)
     memory = Memory(rows, cols, n, fault, sample)
     bases = [
-        memory.add(a, rows, m),
-        memory.add(b, cols, n),
-        memory.add(sa, rows, m),
-        memory.add(sb, cols, n),
+        memory.add(a, m),
+        memory.add(b, n),
+        memory.add(sa, m),
+        memory.add(sb, n),
         memory.end,
     ]
-    parts = list(cut(m, n, bases, (a, b, sa, sb), jobs))
+    parts = list(cut(m, n, k, bases, jobs))
     queue = b"".join(
         bytes(acx.gemm_descriptor(*part, k, decode, *part_bases))
         for part, part_bases in parts
@@ -225,22 +221,16 @@ async def execute(
     if fault == "descriptor":
         queue += bytes(DESCRIPTOR_BYTES)
     memory.add_queue(queue)
-    d.queue_base.value = QUEUE
-    d.count.value = len(queue) // DESCRIPTOR_BYTES
-    assert d.ready.value
-    d.start.value = 1
-    await tick(ports[0])
-    d.start.value = 0
+    await submit(d, QUEUE, len(queue) // DESCRIPTOR_BYTES)
     timeout = 200 + m * n * (250 + 60 * ((k + 31) // 32))
-    tasks = []
+    runs = []
     for i, port in enumerate(ports):
         rng = random.Random(seed + i) if stalls else None
-        tasks.append(cocotb.start_soon(serve(d, port, memory, rng, timeout)))
-    await cocotb.triggers.Combine(*tasks)
-    cycles, rd_bytes, wr_bytes = zip(*(task.result() for task in tasks))
+        runs.append(serve(d, port, memory, rng, timeout))
+    cycles, rd_bytes, wr_bytes = zip(*await gather(*runs))
     if fault in ("fetch", "read", "write"):
         return
-    assert_fp24_equal(memory.words(), expected((a, sa), (b, sb), k))
+    assert_fp24_equal(memory.words(), gemm(a, sa, b, sb).flatten().tolist())
     check_traffic(list(zip(rd_bytes, wr_bytes)), parts, len(queue), memory, k, decode)
     result = {
         "shape": size,
@@ -258,27 +248,30 @@ async def execute(
     return result
 
 
-async def reset(d):
+BUS_PINS = (
+    "arready",
+    "awready",
+    "wready",
+    "rvalid",
+    "rlast",
+    "rdata",
+    "rresp",
+    "bvalid",
+    "bresp",
+    "rid",
+    "bid",
+)
+
+
+async def reset(d, aligned=True):
+    """Start the clocks and reset. Edges of clk meet rising edges of mlp_clk if aligned."""
     torch.set_num_threads(1)
-    for pin in [
-        "start",
-        "arready",
-        "awready",
-        "wready",
-        "rvalid",
-        "rlast",
-        "rdata",
-        "rresp",
-        "bvalid",
-        "bresp",
-        "rid",
-        "bid",
-    ]:
+    for pin in ("start", "queue_base", "count", *BUS_PINS):
         getattr(d, pin).value = 0
-    d.clk.value = 0
+    # Dual-clock 2:1 ratio: clk at 300 MHz (3332 ps), mlp_clk at 600 MHz (1666 ps).
+    Clock(d.clk, 3332, unit="ps").start(start_high=False)
     if hasattr(d, "mlp_clk"):
-        d.mlp_clk.value = 0
-    d.queue_base.value = d.count.value = 0
+        Clock(d.mlp_clk, 1666, unit="ps").start(start_high=aligned)
     if hasattr(d, "all_done"):
         d.all_done.value = 1
     d.rst.value = 1
@@ -322,13 +315,11 @@ OP_SELECTED = "op" in cocotb.plusargs
 async def sequence_without_reset(d):
     """Rejected and failed requests leave nothing behind for the ones that follow."""
     await reset(d)
-    # The count is still zero, so this must not reach the bus.
-    d.start.value = 1
-    await tick(d)
+    # The count is zero, so this must not reach the bus.
+    await submit(d, 0, 0)
     assert (
         d.done.value and d.error.value and not d.arvalid.value and not d.awvalid.value
     )
-    d.start.value = 0
     await tick(d)
     for fault in ("fetch", "read", "write", "descriptor"):
         await execute(d, (1, 1, 32), True, True, fault)
