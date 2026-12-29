@@ -250,8 +250,7 @@ async def reset(d):
     ]:
         getattr(d, "dc_" + pin).value = 0
     d.clk.value = 0
-    if hasattr(d, "mlp_clk"):
-        d.mlp_clk.value = 0
+    d.mlp_clk.value = 0
     # Drive every queue input so no X reaches engine, fabric or ddr4_arbiter.
     d.queue_base.value = d.count.value = 0
     d.rst.value = 1
@@ -277,9 +276,9 @@ async def tc_array(d):
     # Each core gets three columns, then four, and then 16 long ones, where most of the time goes
     # to the weights. Memory always stalls at random here, so the limits leave about 10%.
     for size, limit in (
-        ((3, 3 * CORES, 97), 950),
-        ((1, 4 * CORES, 128), 475),
-        ((1, 16 * CORES, 1024), 2230),
+        ((3, 3 * CORES, 97), 805),
+        ((1, 4 * CORES, 128), 465),
+        ((1, 16 * CORES, 1024), 1940),
     ):
         check_cycles(await run(d, [size], 815), limit, stalls=False)
 

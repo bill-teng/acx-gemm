@@ -1,10 +1,10 @@
 # A tensor core with 8 MACs
 
-This is a design, not a description of the RTL. Today each of the 32 tensor cores has one MAC. This design gives each core 8, so the chip uses 1,280 MLP72s, half of the device. It is meant for batches of 1 to 16 rows, and has two aims: to read GDDR6 at its full speed, and to use each weight for every row of the batch before it is dropped.
+Each of the 32 tensor cores has 8 MACs, so the chip uses 1,280 MLP72s, half of the device. All of this design is built except for the packing of C. It is meant for batches of 1 to 16 rows, and has two aims: to read GDDR6 at its full speed, and to use each weight for every row of the batch before it is dropped.
 
 ## Result
 
-A job splits by columns, so each weight is read once for the whole batch. That is the most reuse that one job allows. What is left is to keep GDDR6 busy. These figures come from [the model](eight_mac_core_model.py), over all the text layers except `lm_head`:
+A job splits by columns, so each weight is read once for the whole batch. That is the most reuse that one job allows. What is left is to keep GDDR6 busy. These figures come from [the model](eight_mac_core_model.py), over all the text layers except `lm_head`. They assume that C is packed:
 
 | Rows (M) | Cycles | GDDR6 busy | MACs busy |
 |---:|---:|---:|---:|
@@ -12,13 +12,25 @@ A job splits by columns, so each weight is read once for the whole batch. That i
 | 2 | 328,976 | 92% | 19% |
 | 4 | 334,438 | 90% | 36% |
 | 8 | 362,572 | 83% | 67% |
-| 9 | 386,704 | 78% | 71% |
+| 9 | 386,757 | 78% | 71% |
 | 12 | 463,218 | 65% | 79% |
 | 16 | 596,515 | 51% | 82% |
 
 Up to 8 rows, GDDR6 sets the time, so 8 rows take only 11% longer than 1. From about 9 rows, the MACs do. A single large layer does better. With N = 4096 and K = 8192, 8 rows keep GDDR6 95% busy and the MACs 76%.
 
 The model assumes a GDDR6 peak of 512 GB/s and memories that never stall. Real memory is slower.
+
+These are cycles of the simulated RTL with 32 cores, also without stalls:
+
+| Job | Output | 1 MAC per core | 8 MACs per core | MACs busy |
+|---|---|---:|---:|---:|
+| 1 × 1024 × 4096 | MXINT8 | 4,948 | 3,005 | 9% |
+| 8 × 1024 × 2048 | MXINT8 | 17,684 | 2,476 | 41% |
+| 8 × 1024 × 4096 | MXINT8 | 34,068 | 3,743 | 55% |
+| 16 × 1024 × 4096 | MXINT8 | | 5,971 | 69% |
+| 8 × 1024 × 4096 | FP24 | 42,229 | 11,873 | 17% |
+
+The last row shows what is left to do. Every FP24 value of C still takes a DDR4 write of its own. Over the text layers, the model puts 8 rows at 1,380,088 cycles that way, 3.8 times as many as with C packed.
 
 ## Reading GDDR6 at full speed
 
@@ -72,7 +84,7 @@ Eight MACs on top of the original data paths would mostly wait. Each of these li
 
 1. **B's scales are in GDDR6 (done).** They were in DDR4. The cores read one scale byte for every 32 weight bytes. At full GDDR6 speed that is about 53 bytes per `clk`, and DDR4 moves 64 for everything. A core also reads its scales one 32-byte beat at a time, which would waste half of each line. With the scales in DDR4, 8 rows would keep the MACs 41% busy instead of 76%.
 2. **Weights get both readers and a read channel of their own (done).** The pair router used to pass on one 32-byte beat per `clk`, 60% of the peak. Over the text layers, that would cost 61% more time with 1 row and 52% with 8. The engine also had one address channel for DDR4 and GDDR6. Now a simulated core takes 1.66 beats per `clk` while it fills a bank, and its share of GDDR6 is 1.67. It keeps that rate with a latency of 200 `clk`.
-3. **C is written in 64-byte lines.** Today every 3-byte value takes a DDR4 write of its own. That alone holds 8 rows to 39%. #16 packs values into 32-byte beats and can merge beats in the arbiter, so it is the place to start. A core owns neighbouring columns, so its values already share lines. A job that [writes C as MXINT8](../README.md#mxint8-output) does not need this. It writes a block of 32 values in two writes.
+3. **C is written in 64-byte lines.** Today every 3-byte value takes a DDR4 write of its own. That alone holds 8 rows of N = 4096 and K = 8192 to 39%. #16 packs values into 32-byte beats and can merge beats in the arbiter, so it is the place to start. A core owns neighbouring columns, so its values already share lines. A job that [writes C as MXINT8](../README.md#mxint8-output) does not need this. It writes a block of 32 values in two writes.
 4. **Every job splits by columns (done).** A job with 32 rows or more used to split by rows. Each core then read all of B, and DDR4 had to send different rows to each core. With one rule, B has one placement, and DDR4 sends each line of A once. Jobs with many rows and few columns got slower. Without memory stalls, 128 × 64 × 256 went from 9,946 to 13,710 cycles, and 96 × 3 × 97 from 847 to 3,679, because 3 columns occupy only 3 cores.
 
 ## Choosing the shape
@@ -87,71 +99,49 @@ Both shapes use each weight for 8 rows. They differ in what the 8 MACs of a core
 | 8 rows, MACs busy | 76% | 76% |
 | 9 rows, MACs busy | 54% | 86% |
 | 12 rows, MACs busy | 72% | 94% |
-| All text layers, 9 rows | 561,337 `clk` | 386,704 `clk` |
+| All text layers, 9 rows | 561,337 `clk` | 386,757 `clk` |
 | All text layers, 12 rows | 576,306 `clk` | 463,218 `clk` |
-| Block RAMs per core, calculated | 26 | 34 |
+| Block RAMs per core, calculated | 14 | 22 |
 
 The two take the same time at 8 and 16 rows. Row lanes work on 8 rows at a time, so 9 rows take two passes and the second is almost empty. Column lanes take one row at a time, so no row count leaves lanes empty. They need the columns of a core to fill the lanes instead. That holds for N = 4096, where a core has 128 columns.
 
-Column lanes cost 256 more block RAMs on the chip, because each lane needs weights of its own. If batches are always a multiple of 8, or if the block RAMs do not fit, row lanes are the better choice. Only the lanes and the meaning of a step would change.
+Column lanes cost 256 more block RAMs on the chip, because each lane needs weights of its own. If batches are always a multiple of 8, or if the block RAMs do not fit, row lanes are the better choice.
 
 Eight separate engines per core were not considered further. Each would need its own weights, or a second level of sharing like the one DDR4 already has.
 
 ## How a core works
 
-One **step** multiplies one block of one row of A with 16 columns of B. It takes one `clk` cycle, which is two `mlp_clk` cycles of 8 columns each. The engine still issues at most one operation per `clk`, as it does today, and never handles the faster clock.
+One **step** multiplies one block of one row of A with 16 columns of B. It takes one `clk` cycle, which is two `mlp_clk` cycles of 8 columns each. The engine issues at most one step per `clk`, and never handles the faster clock.
 
-A tile has 32 columns and up to 16 rows, so a batch of 16 uses its weights in one go. Its rows run in groups of up to 8. The steps of a group go through the columns, then the rows, then the blocks of K. A sum can be used again after 7 `clk`, so a group of 4 rows or more never waits if the tile has more than 16 columns. With 16 or fewer, it takes 7 rows. The rows are cut into groups of similar size. Nine rows run as 5 and 4, because a group of 1 would wait.
+A tile has 32 columns and up to 64 rows. Its rows run in groups of up to 8. The steps of a group go through the columns, then the rows, then the blocks of K. A sum can be used again after 8 `clk`, so a group of 4 rows or more never waits if the tile has more than 16 columns. With 16 or fewer, it takes 8 rows. The last two groups of a tile share their rows evenly. Nine rows run as 5 and 4, because a group of 1 would wait.
 
-```rust
-// engine.x issues one of these per clk. It replaces the column in today's Place.
-pub struct Step {
-    valid: bool,
-    first: bool,         // The sums start from zero
-    bank: Banks,         // Which bank of weights, activations and sums
-    row: u4,             // In the tile
-    half: u1,            // Which 16 of the tile's 32 columns
-    block: u5,           // In the segment
-    columns: u5,         // 1 to 16. The other lanes do nothing
-}
-
-// The rows or columns of a job that one core computes. They are neighbours, and no two cores
-// differ by more than one. With 32 cores and N = 129, core 0 has 5 columns and the others 4.
-struct Share {
-    first: u32,          // index * (size / cores) + min(index, size % cores)
-    count: u32,
-}
-```
-
-| Module | Owns | Does not know |
+| Part | Owns | Does not know |
 |---|---|---|
 | `engine.x` | The order of steps, all addresses, the reads in flight of both NAPs, the core's GDDR6 channel, which banks are full | Data, `mlp_clk`, lanes |
-| `lane.v.in` (new, 8 per core) | The weights, scales and sums of its 4 columns per tile, and one MAC | Rows, tiles, memory |
-| `gemm.v.in` | The activations, and turning a step into two `mlp_clk` cycles | The order of steps |
+| `gemm.v.in` | All buffers, the 8 lanes, and turning a step into two `mlp_clk` cycles | The order of steps |
 | `fabric.x` | Connecting two cores to DDR4 | B and its scales |
 | `ddr4_arbiter.x` | Sending each line of A to the cores that share it, and merging writes of C | B and its scales |
 
-Every sum has one owner, its lane. Today a result crosses to `clk` before it is stored. In this design it stays on `mlp_clk`, and only a count of finished steps crosses.
+Each lane holds the weights and scales of its 4 columns, and one MAC. All lanes use the same address in the same cycle, so one memory as wide as 8 sums serves them all. A result stays on `mlp_clk` on its way to that memory, and only a count of finished steps crosses to `clk`. The engine uses that count to tell when a sum is ready, so a MAC with another latency still gives correct sums.
 
-Memory fills the weights and activations on `mlp_clk`, one block per cycle. So a buffer with one 256-bit write port takes the 64 bytes that arrive per `clk`. Not every core has the same number of columns or tiles, so the arbiter still counts how many cores share a line, as it does today.
+The weights are stored on `mlp_clk`, one block per cycle. So a buffer with one 256-bit write port takes the 64 bytes that arrive per `clk`. A arrives at 32 bytes per `clk`, which is enough unless a tile has 16 columns or fewer.
 
 | Buffer | Size per core | Block RAMs |
 |---|---|---:|
 | Weights | 8 lanes × 2 banks × 4 columns × 32 blocks × 256 bits | 16 |
 | Activations | 2 banks × 8 rows × 32 blocks × 256 bits | 2 |
-| Sums | 8 lanes × 2 banks × 16 rows × 4 columns × 24 bits | 16 |
+| Sums | 2 banks × 64 rows × 4 × 8 lanes × 24 bits | 4 |
 
-The two banks of sums are separate memories. The MAC reads one on every `mlp_clk` cycle, so a shared memory would leave no cycle to read finished sums for C.
+The two banks of sums are separate memories. The MACs read one on every `mlp_clk` cycle, so a shared memory would leave no cycle to read finished sums for C. The scales are small enough for LUT RAM. The NAPs need no buffers of their own, because the weights have room for every beat.
 
-The NAPs need no buffers of their own, because the weights have room for every beat.
-
-That is 1,088 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, so the total is 2,112 of 2,560, or 83%. That is high enough to make placement hard. The sums are the first place to save. The lanes run in step and use the same address, so a bank of 8 lanes fits in 2 block RAMs of 144 bits instead of 8 separate ones. That saves 384 and brings the total to 1,728, or 68%, but the lanes then have to sit near a shared memory. These counts are calculated, and the figure of 2,560 needs a check against the data sheet.
+That is 704 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, so the total is 1,728 of 2,560, or 68%. The price is that the 8 lanes of a core have to sit near one memory of sums. These counts are calculated, and the figure of 2,560 needs a check against the data sheet.
 
 ## Evidence
 
-- **Model against RTL.** Without memory stalls, the model of today's engine is within 2.2% of six single-engine runs, and within 6.4% of three 32-core runs split by columns. It is 13.7% too fast on a small job split by rows. Run `python docs/eight_mac_core_model.py` to repeat it. These runs are from before B's scales moved.
+- **Model against RTL.** Without memory stalls, the model of the engine with one MAC is within 2.2% of six single-engine runs, and within 6.4% of three 32-core runs split by columns. It is 13.7% too fast on a small job split by rows. Run `python docs/eight_mac_core_model.py` to repeat it. These runs are from before B's scales moved.
 - **Moving B's scales.** The move saved 2% to 22% of the cycles of the four 32-core runs. The model puts the new times within 4.2% for the three runs split by columns, and 15% too fast for the other.
-- **Prototype.** Eight lanes with the real MAC and the macro stand-ins matched the Python reference bit for bit, at 16 blocks per `clk`. Reusing a sum after 7 `clk` gave no wrong sums. After 6 `clk` all were wrong. The prototype had no engine or memory, and it is not in the repository. The model uses 8 `clk`, to leave room for one more register.
+- **Lanes.** Without memory stalls, the model is within 2.6% of eight 32-core runs that write MXINT8, and within 5.4% of three that write FP24.
+- **Reusing a sum.** Jobs of one row and one column take 8 `clk` more for each block of K.
 - **Not checked.** Nothing here has been through Synplify or ACE, so 600 MHz, the routing of activations to 8 lanes and the block RAM counts are open.
 
 ## Limits that remain
@@ -163,9 +153,6 @@ That is 1,088 BRAM72Ks for 32 cores. The wide multipliers block another 1,024, s
 
 ## Order of work
 
-B's scales have moved, every job splits into neighbouring columns, each core reads B in bursts from its own channel, with both NAPs at once, and a tile has 32 columns. Each part that is left can be tested before the next one starts.
+What is left is to pack FP24 values of C into 64-byte lines, starting from #16.
 
-1. Add the lanes and steps.
-2. Pack FP24 values of C into 64-byte lines, starting from #16.
-
-Most of these parts change `engine.x` and the simulated memories, so one owner should do them in turn. The block RAM and timing questions need only a lane, so a synthesis run of 8 lanes can start as soon as ACE is available, next to the other parts.
+The block RAM and timing questions need only one core, so a synthesis run can start as soon as ACE is available.

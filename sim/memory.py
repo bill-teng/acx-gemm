@@ -18,23 +18,17 @@ async def tick(d):
         await FallingEdge(d.dut.clk)
         await Timer(100, unit="ps")
         return
-    if hasattr(d, "mlp_clk"):
-        # Dual-clock 2:1 ratio: clk at 300 MHz (3332 ps), mlp_clk at 600 MHz (1666 ps).
-        d.clk.value = 1
-        d.mlp_clk.value = 1
-        await Timer(833, unit="ps")
-        d.mlp_clk.value = 0
-        await Timer(833, unit="ps")
-        d.clk.value = 0
-        d.mlp_clk.value = 1
-        await Timer(833, unit="ps")
-        d.mlp_clk.value = 0
-        await Timer(833, unit="ps")
-        return
+    # clk runs at 300 MHz (3332 ps), and mlp_clk at 600 MHz (1666 ps).
     d.clk.value = 1
-    await Timer(1, unit="ns")
+    d.mlp_clk.value = 1
+    await Timer(833, unit="ps")
+    d.mlp_clk.value = 0
+    await Timer(833, unit="ps")
     d.clk.value = 0
-    await Timer(1, unit="ns")
+    d.mlp_clk.value = 1
+    await Timer(833, unit="ps")
+    d.mlp_clk.value = 0
+    await Timer(833, unit="ps")
 
 
 class Port:

@@ -1,5 +1,4 @@
-// Models a vendor MAC whose latency varies. Inputs are at least two cycles apart, so a result that
-// comes one cycle late never meets the next one.
+// Models a vendor MAC that takes three cycles longer.
 module mac(
   input wire clk,
   input wire rst,
@@ -16,14 +15,12 @@ module mac(
   wire [23:0] result;
   fixed_mac impl(.clk(clk), .rst(rst), .in_valid(in_valid), .a(a), .b(b), .sa(sa), .sb(sb), .acc(acc),
     .out_valid(done), .out(result));
-  reg late, held;
-  reg [23:0] held_result;
+  reg [2:0] late;
+  reg [71:0] results;
   always @(posedge clk) begin
-    if (rst) late <= 1'b1;
-    else if (done) late <= !late;
-    held <= !rst && done && late;
-    held_result <= result;
+    late <= rst ? 3'd0 : {late[1:0], done};
+    results <= {results[47:0], result};
   end
-  assign out_valid = held || (done && !late);
-  assign out = held ? held_result : result;
+  assign out_valid = late[2];
+  assign out = results[71:48];
 endmodule

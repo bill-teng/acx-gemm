@@ -8,7 +8,7 @@ from memory import Port
 
 # Cycles without stalls until the slowest of four ports finishes, by decode mode.
 PORTS = 4
-CYCLE_LIMITS = {False: 835, True: 344}
+CYCLE_LIMITS = {False: 380, True: 245}
 
 
 async def start(d) -> list[Port]:
@@ -16,10 +16,9 @@ async def start(d) -> list[Port]:
     cocotb.start_soon(
         cocotb.clock.Clock(d.clk, 3332, unit="ps").start(start_high=False)
     )
-    if hasattr(d, "mlp_clk"):
-        cocotb.start_soon(
-            cocotb.clock.Clock(d.mlp_clk, 1666, unit="ps").start(start_high=False)
-        )
+    cocotb.start_soon(
+        cocotb.clock.Clock(d.mlp_clk, 1666, unit="ps").start(start_high=False)
+    )
     shadow = {}
     return [Port(d, i, shadow) for i in range(len(d.arvalid))]
 

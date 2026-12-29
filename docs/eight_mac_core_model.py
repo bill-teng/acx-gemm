@@ -26,7 +26,7 @@ class Design:
     row_lanes: bool = False  # the lanes hold different rows, not different columns
     cores: int = 32
     tile_columns: int = 32
-    tile_rows: int = 16
+    tile_rows: int = 64
     group_rows: int = 8  # in one bank of activations
     latency: int = 8  # clk between two uses of a sum
     gddr: float = GDDR_PEAK
@@ -35,6 +35,9 @@ class Design:
     scales_in_ddr: bool = False
     pr15_split: bool = False  # by rows if M >= cores or M >= N
     pack_writes: bool = True  # C leaves in 64-byte lines, not in single values
+    mxint8: bool = (
+        False  # C leaves in blocks of 32 columns, each with a write of its scale
+    )
     one_port: bool = False  # an engine with a 32-byte AXI port of its own
 
 
@@ -86,10 +89,12 @@ def pieces(total: int, size: int) -> list[int]:
     return [min(size, total - i) for i in range(0, total, size)]
 
 
-def evenly(total: int, size: int) -> list[int]:
-    """Cut into as few pieces as fit, of nearly the same size, such as 9 into 5 and 4."""
-    count = ceil(total / size)
-    return [(total + i) // count for i in range(count)]
+def cut_groups(rows: int, size: int) -> list[int]:
+    """Cut a tile into groups. The last two share what is left, such as 9 into 5 and 4."""
+    full = max(rows // size - 1, 0)
+    left = rows - full * size
+    shared = [left] if left <= size else [(left + 1) // 2, left // 2]
+    return [size] * full + shared
 
 
 def sustained(latency: int, burst: int, channels: int = CHANNELS) -> float:
@@ -110,7 +115,7 @@ def plan(d: Design, m: int, n: int, k: int):
     for width, height in product(
         pieces(columns, d.tile_columns), pieces(rows, d.tile_rows)
     ):
-        groups = evenly(height, d.group_rows)
+        groups = cut_groups(height, d.group_rows)
         for blocks in segments:
             scales = width * active if d.scales_in_ddr else 0
             beats = blocks if d.scales_in_ddr else blocks + 1
@@ -125,7 +130,10 @@ def plan(d: Design, m: int, n: int, k: int):
                 acts.append(
                     Fill(group * readers, group * lines * readers, clocks=clocks)
                 )
-        per_row = ceil(width * 3 / 64) if d.pack_writes else width
+        if d.mxint8:
+            per_row = 2 * ceil(width / 32)
+        else:
+            per_row = ceil(width * 3 / 64) if d.pack_writes else width
         tiles.append((len(segments) * len(groups), height * active * per_row))
     return weights, acts, tiles, active
 
@@ -218,6 +226,22 @@ ARRAY_CYCLES = {
     (1, 512, 1024): 1771,
     (8, 512, 512): 7064,
 }
+# Cycles of the RTL with 8 lanes and 32 cores, for C as MXINT8 and as FP24 that is not packed
+MXINT8_CYCLES = {
+    (1, 1024, 4096): 3005,
+    (2, 1024, 4096): 3075,
+    (4, 1024, 4096): 3215,
+    (8, 1024, 2048): 2476,
+    (8, 1024, 4096): 3743,
+    (9, 1024, 4096): 3875,
+    (12, 1024, 4096): 4675,
+    (16, 1024, 4096): 5971,
+}
+FP24_CYCLES = {
+    (1, 512, 1024): 1233,
+    (8, 512, 512): 4766,
+    (8, 1024, 4096): 11873,
+}
 # N and K of every text layer in shapes() of sim/check_gemm.py, except lm_head
 LAYERS = [
     (4096, 8192),
@@ -277,7 +301,13 @@ def text_layers(d: Design, m: int) -> str:
 
 def main() -> None:
     engine = replace(BASELINE, cores=1, one_port=True)
-    for design, counts in ((engine, ENGINE_CYCLES), (BASELINE, ARRAY_CYCLES)):
+    not_packed = replace(COLUMN_LANES, pack_writes=False)
+    for design, counts in (
+        (engine, ENGINE_CYCLES),
+        (BASELINE, ARRAY_CYCLES),
+        (replace(COLUMN_LANES, mxint8=True), MXINT8_CYCLES),
+        (not_packed, FP24_CYCLES),
+    ):
         for shape, cycles in counts.items():
             clk = simulate(design, *shape)["clk"]
             print(f"{shape!s:20} RTL {cycles:6} model {clk:6} {clk / cycles - 1:+.1%}")
@@ -285,7 +315,7 @@ def main() -> None:
         ROW_LANES,
         COLUMN_LANES,
         DDR_SCALES,
-        replace(COLUMN_LANES, name="Column lanes, C not packed", pack_writes=False),
+        replace(not_packed, name="Column lanes, C not packed"),
     )
     for shape in SHAPES:
         print(f"\n{shape}")
