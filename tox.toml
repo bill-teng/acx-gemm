@@ -17,13 +17,22 @@ commands = [
     ["sh", "-c", "test ! -d tests || exec .venv/bin/python -B -m pytest tests"],
 ]
 
-# aislop scan of files changed since HEAD. The agent Stop hooks also run this.
+# aislop scan of files changed since HEAD, with cppcheck from the acx-gemm micromamba environment.
+# The agent Stop hooks also run this.
 [env.aislop]
 package = "skip"
-deps = ["cppcheck==1.5.3"]  # Without it, aislop skips its C++ checks.
-allowlist_externals = ["aislop"]
+allowlist_externals = ["micromamba", "sh"]
 set_env = { AISLOP_NO_TELEMETRY = "1" }
-commands = [["aislop", "ci", "--changes", "--human"]]
+commands_pre = [
+    # `micromamba install` needs an existing environment.
+    ["sh", "-c", "micromamba list -n acx-gemm >/dev/null 2>&1 || micromamba create -y -q -n acx-gemm"],
+    # Installs only when needed, so the Stop hooks also work offline.
+    [
+        "sh", "-c",
+        "micromamba run -n acx-gemm cppcheck --version 2>/dev/null | grep -qF 2.23.0 || micromamba install -y -q -n acx-gemm -c conda-forge cppcheck=2.23.0",
+    ],
+]
+commands = [["micromamba", "run", "-n", "acx-gemm", "aislop", "ci", "--changes", "--human"]]
 
 # RTL build and simulations, using non-Python tools from the acx-gemm micromamba environment.
 [env.sim]
